@@ -19,6 +19,21 @@ defmodule ExMaude.Preloads do
   def runtime_for_pool(pool \\ @default_pool), do: Enum.reverse(current(pool).paths)
 
   @doc false
+  @spec loaded?(atom(), Path.t()) :: boolean()
+  def loaded?(pool, path) do
+    with {:ok, identity} <- identity(path),
+         [_ | _] = workers <- workers(pool) do
+      expanded = Path.expand(path)
+      loaded = current(pool).loaded
+
+      # A replacement worker has no entry until its own preload succeeds.
+      Enum.all?(workers, fn worker -> match?(%{^expanded => ^identity}, loaded[worker]) end)
+    else
+      _ -> false
+    end
+  end
+
+  @doc false
   @spec loaded_for_pool(atom()) :: [Path.t()]
   def loaded_for_pool(pool \\ @default_pool) do
     state = current(pool)

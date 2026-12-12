@@ -184,7 +184,7 @@ defmodule ExMaude.Maude do
 
     cond do
       not File.exists?(path) -> {:error, Error.file_not_found(path)}
-      already_loaded?(path, pool) -> :ok
+      Preloads.loaded?(pool, path) -> :ok
       true -> load_once(path, pool, opts)
     end
   end
@@ -208,19 +208,8 @@ defmodule ExMaude.Maude do
   # Re-check inside the lock: while we waited, the caller that held it may
   # have completed the load we were about to duplicate.
   defp load_unless_loaded(path, pool, opts) do
-    if already_loaded?(path, pool), do: :ok, else: do_load_file(path, opts)
+    if Preloads.loaded?(pool, path), do: :ok, else: do_load_file(path, opts)
   end
-
-  # Both successful startup preloads and runtime loads record the same
-  # content-derived identity without requiring a pool call here.
-  defp already_loaded?(path, pool) do
-    case Preloads.identity(path) do
-      {:ok, identity} -> Enum.any?(Preloads.loaded_for_pool(pool), &same_path?(&1, identity))
-      :error -> false
-    end
-  end
-
-  defp same_path?(left, right), do: Path.expand(left) == Path.expand(right)
 
   @doc """
   Loads a Maude module from a string.

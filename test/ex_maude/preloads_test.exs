@@ -3,6 +3,8 @@ defmodule ExMaude.PreloadsTest do
 
   use ExUnit.Case, async: false
 
+  import ExMaude.MaudeCase, only: [start_maude_pool!: 1]
+
   alias ExMaude.Preloads
 
   setup do
@@ -11,14 +13,12 @@ defmodule ExMaude.PreloadsTest do
     Application.put_env(:ex_maude, :preload_modules, ["/configured.maude"])
 
     for pool <- [:pool_a, :pool_b] do
-      start_supervised!(
-        ExMaude.Pool.child_spec(
-          name: pool,
-          pool_size: 1,
-          pool_max_overflow: 0,
-          maude_path: Path.expand("../support/fake_maude.sh", __DIR__),
-          preload_modules: []
-        )
+      start_maude_pool!(
+        name: pool,
+        pool_size: 1,
+        pool_max_overflow: 0,
+        maude_path: Path.expand("../support/fake_maude.sh", __DIR__),
+        preload_modules: []
       )
     end
 
@@ -76,18 +76,54 @@ defmodule ExMaude.PreloadsTest do
   end
 
   @tag :tmp_dir
+  test "only an unchanged file at the same path in the same pool skips loading", %{tmp_dir: dir} do
+    path = Path.join(dir, "first.maude")
+    other = Path.join(dir, "second.maude")
+    source = "fmod FIRST is endfm"
+    File.write!(path, source)
+    File.write!(other, source)
+
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:ex_maude, :server, :command_start],
+        fn _, _, %{pid: worker}, recipient -> send(recipient, {:command, worker}) end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert :ok = ExMaude.ensure_file_loaded(path, pool: :pool_a)
+    assert_received {:command, first}
+    assert :ok = ExMaude.ensure_file_loaded(Path.relative_to_cwd(path), pool: :pool_a)
+    refute_received {:command, _}
+
+    assert :ok = ExMaude.ensure_file_loaded(other, pool: :pool_a)
+    assert_received {:command, ^first}
+    assert :ok = ExMaude.ensure_file_loaded(path, pool: :pool_b)
+    assert_received {:command, second}
+    refute first == second
+
+    File.write!(path, "fmod OTHER is endfm")
+    assert :ok = ExMaude.ensure_file_loaded(path, pool: :pool_a)
+    assert_received {:command, ^first}
+    assert :ok = ExMaude.ensure_file_loaded(other, pool: :pool_a)
+    refute_received {:command, _}
+  end
+
+  @tag :tmp_dir
   test "loaded identities require every live worker and exclude replacements", %{tmp_dir: dir} do
     pool = :partial_identity_pool
 
-    start_supervised!(
-      ExMaude.Pool.child_spec(
-        name: pool,
-        pool_size: 2,
-        pool_max_overflow: 0,
-        preload_modules: [],
-        worker_module: ExMaude.Backend.Port,
-        maude_path: Path.expand("../support/fake_maude.sh", __DIR__)
-      )
+    start_maude_pool!(
+      name: pool,
+      pool_size: 2,
+      pool_max_overflow: 0,
+      preload_modules: [],
+      worker_module: ExMaude.Backend.Port,
+      maude_path: Path.expand("../support/fake_maude.sh", __DIR__)
     )
 
     path = Path.join(dir, "module.maude")
@@ -96,17 +132,33 @@ defmodule ExMaude.PreloadsTest do
     first = ExMaude.Pool.checkout(pool: pool)
     second = ExMaude.Pool.checkout(pool: pool)
 
+    refute Preloads.loaded?(:missing_pool, path)
+    refute Preloads.loaded?(pool, path)
     assert :ok = Preloads.mark_loaded(pool, [path], first)
+    refute Preloads.loaded?(pool, path)
     refute identity in Preloads.loaded_for_pool(pool)
     assert :ok = Preloads.mark_loaded(pool, [path], second)
+    assert Preloads.loaded?(pool, path)
     assert identity in Preloads.loaded_for_pool(pool)
+
+    File.write!(path, "fmod CHANGED is endfm")
+    refute Preloads.loaded?(pool, path)
+    :ok = Preloads.mark_loaded(pool, [path], first)
+    refute Preloads.loaded?(pool, path)
+    File.write!(path, "fmod IDENTITY is endfm")
+    refute Preloads.loaded?(pool, path)
 
     GenServer.stop(first)
     replacement = ExMaude.Pool.checkout(pool: pool)
     refute replacement in [first, second]
+    refute Preloads.loaded?(pool, path)
     refute identity in Preloads.loaded_for_pool(pool)
     assert :ok = Preloads.mark_loaded(pool, [path], replacement)
+    assert Preloads.loaded?(pool, path)
     assert identity in Preloads.loaded_for_pool(pool)
+
+    :ok = File.rm(path)
+    refute Preloads.loaded?(pool, path)
   end
 
   test "identical source has distinct pool-owned files" do
