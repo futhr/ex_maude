@@ -1,129 +1,77 @@
 # ExMaude Usage Rules
 
-Guidelines for AI agents and developers working with ExMaude - Elixir bindings for the Maude formal verification system.
+## Start a pool
+
+Add `ExMaude.Pool.child_spec/1` to the host application's supervision tree.
+The library starts no workers automatically. To try the examples in a fresh
+IEx session, start a temporary supervisor.
+
+```elixir
+{:ok, supervisor} =
+  Supervisor.start_link([ExMaude.Pool.child_spec(pool_size: 2)], strategy: :one_for_one)
+
+{:ok, "3"} = ExMaude.reduce("NAT", "1 + 2")
+```
+
+Pass `name: :verification_pool` to the child spec for a named pool. Use
+`pool: :verification_pool` consistently for loads and commands targeting it.
+`ExMaude.Pool.transaction/2` keeps a sequence of `ExMaude.Server` calls on
+one worker and checks it back in when the callback finishes. The checkout
+timeout bounds the wait for a worker. Command timeouts apply separately.
 
 Every backend enforces the same `:max_response_bytes` ceiling (16 MiB by
 default). A response that crosses it returns
 `%ExMaude.Error{type: :response_too_large}` and retires the worker; retry only
 after reducing the Maude command's output or deliberately raising the limit.
 
-## Overview
+## Terms and search
 
-ExMaude provides a high-level Elixir API for interacting with Maude, a formal
-specification language based on rewriting logic. It manages independent Maude
-processes through a pluggable Port, C-Node, or NIF backend and a Poolboy worker
-pool.
-
-## Core Concepts
-
-### Maude Operations
-
-- **reduce** - Apply equations to simplify a term to normal form (deterministic)
-- **rewrite** - Apply rules and equations (may be non-deterministic)
-- **search** - Explore state space to find states matching a pattern
-- **load_file** - Load a Maude module file into all workers
-- **ensure_file_loaded** - Idempotently load a file on concurrent runtime paths
-
-### Module Types in Maude
-
-- `fmod ... endfm` - Functional modules with equations only
-- `mod ... endm` - System modules with rules and equations
-
-## API Usage
-
-### Reducing Terms
+- Use `parse/3` to inspect a term's sort and syntax. Use `reduce/3` to apply
+  equations and return the normal form as a string.
+- A functional module (`fmod ... endfm`) defines equations. A system module
+  (`mod ... endm`) can also define rewrite rules. Use `rewrite/3` to follow
+  one execution. Set `:max_rewrites` when the rules may loop.
+- Use `search/4` to find matching states. It defaults to one solution and
+  depth 100. Set `:timeout` in milliseconds to override the command budget.
+  The default `=>*` arrow includes the initial state. Choose `=>1` for one
+  step, `=>+` for one or more steps, or `=>!` for terminal states.
 
 ```elixir
-# GOOD: Use reduce for deterministic computation
-{:ok, "6"} = ExMaude.reduce("NAT", "1 + 2 + 3")
-
-# GOOD: Handle errors
-case ExMaude.reduce("NAT", term) do
-  {:ok, result} -> process(result)
-  {:error, %ExMaude.Error{type: :parse_error}} -> handle_parse_error()
-  {:error, %ExMaude.Error{type: :timeout}} -> retry_or_fail()
-end
-
-# BAD: Ignoring errors
-{:ok, result} = ExMaude.reduce("NAT", user_input)  # Will crash on error
+{:ok, [%{substitution: %{"N:Nat" => "0"}}]} = ExMaude.search("NAT", "0", "N:Nat")
 ```
 
-### Rewriting Terms
+### Interpreting results
 
-```elixir
-# GOOD: Set max_rewrites to prevent infinite loops
-{:ok, result} = ExMaude.rewrite("MY-MOD", "initial", max_rewrites: 100)
+`search/4` lists matches without reporting completion. For a record of the
+search, pass exact model bytes, a structured query and a Maude executable path
+to `ExMaude.Verification.SearchRun.run/3`. It uses an isolated Port worker,
+records the search output digest and retrieves the first solution's path
+before closing that session. Query fields exclude command delimiters.
 
-# BAD: Unlimited rewrites on potentially non-terminating rules
-{:ok, result} = ExMaude.rewrite("MY-MOD", "initial")
-```
+Check `termination`. At depth `N` the runner probes depth `N+1` to detect a
+larger frontier (`:depth_truncation`). With `max_depth: :unbounded`,
+`:exhausted_search_space` requires a recognized terminal marker and no
+solution cutoff. The result applies to that model, query and executable.
+A solution cutoff, timeout, output truncation, worker loss or parse error
+leaves absence of a counterexample unresolved. There is no state-count limit.
 
-### Searching State Space
-
-```elixir
-# GOOD: Set reasonable bounds
-{:ok, solutions} = ExMaude.search("MY-MOD", "init", "goal",
-  max_depth: 10,
-  max_solutions: 5,
-  timeout: 30_000
-)
-
-# GOOD: Use appropriate search arrows
-# =>1  exactly one step
-# =>+  one or more steps  
-# =>*  zero or more steps (default)
-# =>!  to normal form only
-
-# Defaults: at most one solution, depth 100, and the configured command timeout
-{:ok, solutions} = ExMaude.search("MY-MOD", "init", "goal")
-```
-
-The list-returning `search/4` preserves its historical shape and does not
-report completion. For an evidence-bearing run, use
-`ExMaude.Verification.SearchRun.run/3` with exact model bytes, a structured
-query and an explicit Maude executable path. It starts one isolated Port
-worker, retains the search-output digest and retrieves the first solution's
-`show path` bytes before that worker exits. A bounded run searches again at
-depth `N+1` and reports `:depth_truncation` when it finds a larger frontier.
-Read
-`termination`: a completed declared bound is not an unbounded or finite-model
-proof. An explicit `max_depth: :unbounded` search reports
-`:exhausted_search_space` only when Maude finishes with a recognized terminal
-marker and without a solution cutoff; the claim is scoped to the exact model,
-query and executable in its receipt. A solution limit, timeout, output
-truncation, worker loss or parser error is inconclusive for a no-counterexample
-claim. Query fields in this initial API exclude Maude command delimiters. A
-force-stopped caller retires its isolated OS worker; it cannot receive a typed
-cancellation result after termination. For a typed `:cancelled` receipt, pass a
-host-supervised, single-use `ExMaude.Verification.Cancellation` PID as
-`:cancellation` and call `Cancellation.request/1`; await the SearchRun result
-after the request is recorded. Cancellation preserves run identity and clears
-findings after worker retirement. It does not interrupt executable identification
-or model preparation. See the [cancellation contract](docs/specs/search-run-cancellation.md).
-State-count limits and the broader positive-proof profile remain unsupported.
+For a typed `:cancelled` receipt, pass a host-supervised, single-use
+`ExMaude.Verification.Cancellation` PID as `:cancellation`. Call
+`ExMaude.Verification.Cancellation.request/1` and await the run result.
+Cancellation clears findings after worker retirement. Identification and
+model preparation can finish before cancellation takes effect. If the caller
+dies, cleanup retires its worker but cannot deliver a receipt. See the
+[cancellation contract](docs/specs/search-run-cancellation.md).
 
 ### Loading Modules
 
+Use `preload_modules` for files known at startup. Choose `load_file/2` for
+an explicit reload and `ensure_file_loaded/2` for concurrent callers sharing a
+file. `load_module/2` takes source text.
+
 ```elixir
-# GOOD: Check file exists or handle error
-case ExMaude.load_file(path) do
-  :ok -> :loaded
-  {:error, %ExMaude.Error{type: :file_not_found}} -> create_or_fail()
-end
-
-# GOOD: Avoid duplicate broadcasts when concurrent requests need the same file
-:ok = ExMaude.ensure_file_loaded(path, pool: :verification_pool)
-
-# GOOD: Load from string for dynamic modules
-ExMaude.load_module("""
-fmod MY-MOD is
-  sort Foo .
-  op bar : -> Foo .
-endfm
-""")
-
-# GOOD: Use bundled IoT module
-:ok = ExMaude.load_file(ExMaude.iot_rules_path())
+:ok = ExMaude.ensure_file_loaded(ExMaude.iot_rules_path())
+:ok = ExMaude.load_module("fmod MY-MOD is sort Foo . op bar : -> Foo . endfm")
 ```
 
 File loads retain their original paths so relative imports resolve correctly.
@@ -150,7 +98,6 @@ differently and are distinct property values.
 ### Using the High-Level API
 
 ```elixir
-# GOOD: Use ExMaude.IoT module for conflict detection
 rules = [
   %{
     id: "motion-light",
@@ -168,11 +115,8 @@ rules = [
   }
 ]
 
-{:ok, conflicts} = ExMaude.IoT.detect_conflicts(rules)
-
-# GOOD: Validate rules before detection
-:ok = ExMaude.IoT.validate_rule(rule)
-{:error, errors} = ExMaude.IoT.validate_rule(%{})
+:ok = ExMaude.IoT.validate_rules(rules)
+{:ok, [%{type: :state_conflict}]} = ExMaude.IoT.detect_conflicts(rules)
 ```
 
 For attributable bundled-model runs, use
@@ -187,74 +131,42 @@ use an isolated Port worker and require an executable with an adjacent
 
 ### Conflict Types
 
-- **state_conflict** - Same device, incompatible state changes
-- **env_conflict** - Opposing environmental effects
-- **state_cascade** - Rule output triggers another rule
-- **state_env_cascade** - Combined state-environment cascading
+- `:state_conflict` covers conflicting assignments to one device property
+  or one shared environment key.
+- `:env_conflict` covers conflicting assignments to one environment key.
+  The same pair also produces `:state_conflict`, even across devices.
+- `:state_cascade` means an action can trigger another rule.
+- `:state_env_cascade` means an environment write can trigger another rule.
+
+`:conflict_types` selects returned findings. The pooled `detect_conflicts/2`
+checks this filter after execution. The receipt API validates it before
+starting the run. Neither changes the four checks in the model.
 
 ### Rule Structure
 
-Validation checks proper lists at collection boundaries. AI tool arguments
-must be plain maps, with distinct keys after atom-to-string conversion.
+Validation checks proper lists at collection boundaries.
 Batch validation retains all errors when rule IDs or diagnostic keys collide.
 Safety targets accept a predicate or a proper list of predicates; an empty list
 retains its meaning as an empty conjunction. Liveness requires one predicate.
 Malformed targets return `:validation` errors before accessing a pool.
 
-```elixir
-# Rule map structure
-%{
-  id: String.t(),           # Required: unique identifier
-  thing_id: String.t(),     # Required: target device
-  trigger: trigger(),       # Required: condition
-  actions: [action()],      # Required: list of actions
-  priority: integer()       # Optional: defaults to 1
-}
-
-# Trigger types
-{:prop_eq, property, value}
-{:prop_gt, property, number}
-{:prop_lt, property, number}
-{:env_eq, property, value}
-{:always}
-{:and, trigger, trigger}
-{:or, trigger, trigger}
-{:not, trigger}
-
-# Action types
-{:set_prop, thing_id, property, value}
-{:set_env, property, value}
-{:invoke, thing_id, action_name}
-```
+Use the `trigger()` and `action()` types in `ExMaude.IoT` for the supported
+tuple shapes. In a bounded execution, missing properties fail comparisons,
+`:invoke` has no modeled state change and priority does not resolve competing
+actions. Pairwise conflict checks do not establish joint reachability.
 
 ## Structured Types
 
-### ExMaude.Term
+Use `ExMaude.Term` when you have a complete result line including its sort.
 
 ```elixir
-# Parse Maude output into structured term
 {:ok, term} = ExMaude.Term.parse("result Nat: 42")
-term.value  #=> "42"
-term.sort   #=> "Nat"
-
-# Convert to Elixir types
 {:ok, 42} = ExMaude.Term.to_integer(term)
-{:ok, true} = ExMaude.Term.to_boolean(bool_term)
 ```
 
-### ExMaude.Error
-
-```elixir
-# Errors are structured with type and message
-%ExMaude.Error{
-  type: :parse_error | :module_not_found | :timeout | :maude_crash | ...,
-  message: String.t(),
-  details: map() | nil
-}
-
-# Check if error is recoverable
-ExMaude.Error.recoverable?(error)  #=> true for :timeout, :maude_crash
-```
+Handle `{:error, reason}` at the call site. For `%ExMaude.Error{}`,
+`ExMaude.Error.recoverable?/1` classifies the error. Decide whether replaying
+the command is appropriate for the current model and session.
 
 ## Configuration
 
@@ -269,43 +181,11 @@ config :ex_maude,
   telemetry_include_commands: false    # Secure default: command text is omitted
 ```
 
-## Pool Management
-
-```elixir
-# GOOD: the host owns placement, lifecycle, and configuration
-children = [
-  ExMaude.Pool.child_spec(name: :verification_pool, pool_size: 4)
-]
-{:ok, supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
-
-# GOOD: Let the pool manage workers automatically
-{:ok, result} = ExMaude.reduce("NAT", "1 + 2", pool: :verification_pool)
-
-# GOOD: Use transaction for multiple operations on same worker
-ExMaude.Pool.transaction(fn worker ->
-  ExMaude.Server.load_file(worker, path)
-  ExMaude.Server.execute(worker, "reduce in MY-MOD : term .")
-end, pool: :verification_pool)
-
-# GOOD: Broadcast to all workers for module loading
-{:ok, results} = ExMaude.Pool.broadcast(fn worker ->
-  ExMaude.Server.load_file(worker, path)
-end, pool: :verification_pool)
-
-# GOOD: high-level loading supports named pools; use the idempotent form on
-# concurrent runtime paths
-:ok = ExMaude.ensure_file_loaded(path, pool: :verification_pool)
-```
-
 ## Backend Selection
 
-ExMaude provides three backends with different deployment requirements:
-
-```elixir
-config :ex_maude, backend: :port    # default — text I/O, full process isolation
-config :ex_maude, backend: :cnode   # C bridge over Erlang distribution
-config :ex_maude, backend: :nif     # Rustler NIF managing subprocess pipes
-```
+Set `:backend` before starting the pool. Restart the affected pools to
+change the backend. Check `ExMaude.Backend.available_backends/0` in the
+running VM.
 
 Backend load responses use the shared Maude diagnostic parser. Words such as
 `Warning` or `Error` inside valid result values do not make a load fail. The NIF
@@ -314,7 +194,7 @@ bytes, retiring the worker rather than silently replacing those bytes.
 
 | Backend | When to choose it |
 |---|---|
-| `:port` | Default. Safest. Works on any platform with a Maude binary. Maude crash never affects the BEAM. |
+| `:port` | Default. Runs the Maude executable over pipes. |
 | `:cnode` | Uses a C bridge and Erlang distribution. Requires `epmd` and the compiled bridge; benchmark it against Port for the target workload. |
 | `:nif` | Native code drives the Maude subprocess through pipes. A native crash can crash the VM even though Maude itself remains a subprocess. |
 
@@ -336,97 +216,19 @@ EX_MAUDE_BUILD=1 mix deps.compile ex_maude
 Development snapshots with an empty NIF checksum file keep the NIF unavailable
 unless a source build is requested. Port and C-Node remain usable independently.
 
-Verify availability at runtime:
-
-```elixir
-ExMaude.Backend.available_backends()
-#=> [:port, :cnode, :nif]
-```
-
-## Error Handling Patterns
-
-```elixir
-# GOOD: Pattern match on error types
-case ExMaude.reduce("MOD", term) do
-  {:ok, result} -> 
-    {:ok, result}
-  {:error, %ExMaude.Error{type: :timeout}} -> 
-    {:error, :retry_later}
-  {:error, %ExMaude.Error{type: :parse_error, message: msg}} -> 
-    {:error, {:invalid_term, msg}}
-  {:error, %ExMaude.Error{type: :module_not_found}} -> 
-    {:error, :load_module_first}
-  {:error, error} -> 
-    {:error, error}
-end
-
-# GOOD: Use recoverable? for retry logic
-if ExMaude.Error.recoverable?(error) do
-  retry(operation)
-else
-  fail(error)
-end
-```
-
 ## Testing
 
-```elixir
-# Integration tests require Maude
-# Tag with @moduletag :integration or @tag :integration
+In ExUnit, use `start_supervised!(ExMaude.Pool.child_spec())` for a test
+that needs a pool. Keep tests sharing a registered name synchronous.
+Use `@tag :integration` to separate tests that need a Maude executable.
+To opt in explicitly, configure `ExUnit.start(exclude: [:integration])`
+in the test helper and run `mix test --include integration`.
 
-defmodule MyTest do
-  use ExMaude.MaudeCase
-  
-  @moduletag :integration
-  
-  test "reduces term", %{maude_available: true} do
-    {:ok, "6"} = ExMaude.reduce("NAT", "1 + 2 + 3")
-  end
-end
+## AI Rules
 
-# Run integration tests
-# mix test --include integration
-```
-
-## Common Mistakes
-
-### Don't construct Maude syntax manually when APIs exist
-
-```elixir
-# BAD: Manual Maude command construction
-ExMaude.execute("reduce in CONFLICT-DETECTOR : detectConflicts(...) .")
-
-# GOOD: Use the IoT API
-ExMaude.IoT.detect_conflicts(rules)
-```
-
-### Don't ignore timeouts
-
-```elixir
-# BAD: Default timeout may be too short for complex operations
-ExMaude.search("MOD", "init", "goal")
-
-# GOOD: Set appropriate timeout
-ExMaude.search("MOD", "init", "goal", timeout: 60_000)
-```
-
-### Don't forget to load modules
-
-```elixir
-# BAD: Using module before loading
-ExMaude.reduce("MY-CUSTOM-MOD", term)  # Will fail
-
-# GOOD: Load first; use ensure_file_loaded when multiple callers may race
-:ok = ExMaude.ensure_file_loaded("my-custom-mod.maude")
-{:ok, result} = ExMaude.reduce("MY-CUSTOM-MOD", term)
-```
-
-## AI Rules (v0.2.0+)
-
-`ExMaude.AI` is the parallel API to `ExMaude.IoT` for AI-generated
-rules over Agents, Capabilities, ToolInvocations, and richer
-predicates. It targets the bundled `priv/maude/ai-rules.maude`
-template.
+`ExMaude.AI` checks agent policies against `priv/maude/ai-rules.maude`.
+Use plain maps for tool arguments. Keys must remain distinct after converting
+atom keys to strings.
 
 ### Supported predicate shapes
 
@@ -503,23 +305,15 @@ rules = [
   }
 ]
 
-{:ok, conflicts} = ExMaude.AI.detect_conflicts(rules, jurisdictions: [:eu, :ch])
+{:ok, []} = ExMaude.AI.detect_conflicts(rules, jurisdictions: [:eu, :ch])
 ```
 
-### When to choose AI rules over IoT rules
+The model does not implement `:contains` or `:matches`. The validator
+rejects them. Evaluate these predicates where the matching semantics are
+defined.
 
-Use `ExMaude.IoT` when modelling Things, Properties, and Actions
-in a single deployment (one building, one factory, one farm).
-Use `ExMaude.AI` when modelling Agents with capability ontologies,
-tool-invocation argument structure, tenant scoping, sovereignty,
-authority levels, or approval gates. Both can ship in the same
-application — the templates and APIs are independent.
-
-### Unsupported predicates
-
-`:contains` and `:matches` are decidable operations, but this Maude template
-does not implement them. The validator returns an unsupported-predicate error;
-evaluate them in the component that defines the intended string/regex semantics.
+Stop the temporary supervisor with `Supervisor.stop(supervisor)` when you
+finish the IEx session.
 
 ## Links
 

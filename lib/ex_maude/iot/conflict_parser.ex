@@ -27,14 +27,14 @@ defmodule ExMaude.IoT.ConflictParser do
 
   ## Conflict Types
 
-  The parser recognizes four conflict types from the AutoIoT paper:
+  The bundled model can return several findings for the same pair of rules.
 
   | Maude Type | Elixir Atom | Description |
   |------------|-------------|-------------|
-  | `stateConflict` | `:state_conflict` | Same device, incompatible states |
-  | `envConflict` | `:env_conflict` | Opposing environmental effects |
-  | `stateCascade` | `:state_cascade` | Rule output triggers conflicting rule |
-  | `stateEnvCascade` | `:state_env_cascade` | Combined cascading effects |
+  | `stateConflict` | `:state_conflict` | Different values for one device property or environment key |
+  | `envConflict` | `:env_conflict` | Different values for one environment key |
+  | `stateCascade` | `:state_cascade` | An action can trigger another rule |
+  | `stateEnvCascade` | `:state_env_cascade` | An environment write can trigger another rule |
 
   ## Parsed Output
 

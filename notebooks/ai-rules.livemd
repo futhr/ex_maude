@@ -42,12 +42,9 @@ Where `ExMaude.IoT` models physical-IoT rules (Things, Properties, Actions),
 * **Sovereignty** — jurisdiction-bound invocations
 * **Authority levels** — required-vs-granted authority tracking
 * **Approval gates** — explicit gates before high-impact actions
-* **Budget intervals** — symbolic arithmetic over budget envelopes
+* **Budget intervals** — the model encodes intervals without checking for budget conflicts
 
-Both modules target the same Maude verification core and follow the same
-**detect → fix → prove clean** workflow shown in the
-[Advanced Usage](advanced.livemd) notebook — read that first if you haven't.
-They can ship in the same application; the templates and APIs are independent.
+The [Advanced Usage](advanced.livemd) notebook introduces pairwise checks for IoT rules. This notebook uses the separate agent policy model. A clean result means none of the supported checks matched.
 
 ## Rule Vocabulary
 

@@ -1,30 +1,23 @@
 defmodule ExMaude do
   @moduledoc """
-  Elixir bindings for the Maude formal specification and verification system.
+  Reduce terms, apply rewrite rules and search Maude models from Elixir.
 
-  ExMaude provides a high-level API for interacting with Maude, a formal
-  specification language based on rewriting logic. It supports:
-
-  - Term reduction and normalization
-  - Module loading and management
-  - Search operations for state space exploration
-  - IoT rule conflict detection (`ExMaude.IoT`)
-  - AI rule conflict detection (`ExMaude.AI`)
-  - Pluggable backend architecture (Port, C-Node, NIF)
+  For the bundled rule models, see `ExMaude.IoT` and `ExMaude.AI`.
+  For a search that records bounds, termination and evidence, see
+  `ExMaude.Verification.SearchRun`.
 
   ## Quick Start
 
-      # Add `ExMaude.Pool.child_spec/1` to your application's supervision tree.
+  Add `ExMaude.Pool.child_spec/1` to your application's supervision tree.
+  In a fresh IEx session you can start a temporary pool yourself.
 
-      # Reduce a term
-      {:ok, result} = ExMaude.reduce("NAT", "1 + 2 + 3")
-      # => {:ok, "6"}
+      {:ok, supervisor} =
+        Supervisor.start_link([ExMaude.Pool.child_spec(pool_size: 2)], strategy: :one_for_one)
 
-      # Load a custom module
-      :ok = ExMaude.load_file("/path/to/my-module.maude")
+      {:ok, "6"} = ExMaude.reduce("NAT", "1 + 2 + 3")
+      {:ok, [%{substitution: %{"N:Nat" => "0"}}]} = ExMaude.search("NAT", "0", "N:Nat")
 
-      # Search for states
-      {:ok, states} = ExMaude.search("MY-MOD", "initial", "final", max_depth: 10)
+      Supervisor.stop(supervisor)
 
   ## Configuration
 
@@ -38,31 +31,10 @@ defmodule ExMaude do
         preload_modules: [],           # Modules loaded when workers start
         telemetry_include_commands: false
 
-  ## Architecture
-
-  ExMaude uses a pluggable backend architecture with a Poolboy worker pool.
-  Each worker maintains a persistent Maude session.
-
-  ```
-                        ExMaude (Public API)
-                              │
-                    ExMaude.Backend (Behaviour)
-                              │
-        ┌─────────────────────┼─────────────────────┐
-        │                     │                     │
-        ▼                     ▼                     ▼
-  Backend.Port         Backend.CNode         Backend.NIF
-        │                     │                     │
-        ▼                     ▼                     ▼
-   Pipes + Maude CLI   Erlang Distribution   Rust-managed Maude
-                       + C bridge process    subprocess (pipes)
-  ```
-
   ## Backends
 
-  All three backends run Maude as a **separate OS process** — a Maude crash
-  never takes down the BEAM. They differ in transport and in how much
-  native code runs inside the BEAM itself:
+  Each pool worker maintains a persistent session with a separate Maude
+  process. Select the backend before starting the pool.
 
   | Backend | Transport | Notes |
   |---------|-----------|-------|
@@ -80,8 +52,8 @@ defmodule ExMaude do
       ExMaude.reduce("NAT", "1 + 2")
       #=> {:ok, "3"}
 
-      ExMaude.reduce("STRING", "\"hello\" + \" \" + \"world\"")
-      #=> {:ok, "\"hello world\""}
+      ExMaude.reduce("STRING", ~s("hello" + " " + "world"))
+      #=> {:ok, ~s("hello world")}
 
   ## Options
 
@@ -93,13 +65,13 @@ defmodule ExMaude do
   @doc """
   Rewrites a term using the rules in the given module.
 
-  Unlike `reduce/3`, this applies rewrite rules (potentially non-deterministically)
-  rather than just equations.
+  Rewrite rules can be nondeterministic. Set `:max_rewrites` to bound the
+  number of rule applications and `:timeout` to limit command time.
 
   ## Examples
 
-      ExMaude.rewrite("MY-MOD", "initial-state", max_rewrites: 100)
-      #=> {:ok, "final-state"}
+      :ok = ExMaude.load_module("mod STEP is sort S . ops a b : -> S . rl a => b . endm")
+      {:ok, "b"} = ExMaude.rewrite("STEP", "a", max_rewrites: 1)
   """
   @spec rewrite(String.t(), String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   defdelegate rewrite(module, term, opts \\ []), to: ExMaude.Maude
@@ -107,12 +79,14 @@ defmodule ExMaude do
   @doc """
   Searches for states reachable from an initial term.
 
-  Uses Maude's `search` command to explore the state space defined by rewrite rules.
+  By default, the initial state can match the pattern without a rewrite.
+  The result lists matching states within the search bounds. An empty list
+  alone does not establish that the target is unreachable.
 
   ## Examples
 
-      ExMaude.search("MY-MOD", "init", "target", max_depth: 10)
-      #=> {:ok, [%{solution: 1, state_num: 5, substitution: %{"S" => "target"}}]}
+      ExMaude.search("NAT", "0", "N:Nat")
+      #=> {:ok, [%{solution: 1, state_num: 0, substitution: %{"N:Nat" => "0"}}]}
 
   ## Options
 
@@ -197,7 +171,7 @@ defmodule ExMaude do
   ## Examples
 
       ExMaude.parse("NAT", "1 + 2 + 3")
-      #=> {:ok, "1 + 2 + 3"}
+      #=> {:ok, "NzNat: 1 + 2 + 3"}
 
   ## Options
 

@@ -8,21 +8,16 @@ defmodule ExMaude.IoT do
 
   ## Conflict Types
 
-  1. **State Conflict** - Two rules target the same device property with
-     incompatible values. Example: motion sensor turns light on while
-     time-based rule turns it off.
+  - `:state_conflict` covers different values written to the same device
+    property or shared environment key.
+  - `:env_conflict` covers different values written to the same environment key.
+  - `:state_cascade` means an action can trigger another rule.
+  - `:state_env_cascade` means an environment write can trigger another rule.
 
-  2. **Environment Conflict** - Two rules produce opposing environmental
-     effects. Example: one rule opens a window to cool, another closes it
-     to reduce noise.
-
-  3. **State Cascade** - A rule's output triggers another rule, creating
-     unexpected chains. Example: door open → light on → play sound →
-     light off creates oscillation.
-
-  4. **State-Environment Cascade** - Combined state and environment effects
-     cascade through multiple rules. Example: AC on → window closes →
-     CO2 rises → window opens → conflicts with AC.
+  The checks overlap. For example, two `:set_env` actions that assign different
+  values to `"temperature"` produce both `:state_conflict` and `:env_conflict`,
+  even when the rules belong to different devices. A pairwise finding does
+  not establish that the two triggers can occur together.
 
   ## Usage
 
@@ -127,7 +122,8 @@ defmodule ExMaude.IoT do
   ## Options
 
     * `:timeout` - Maximum time in milliseconds (default: 10000)
-    * `:conflict_types` - List of conflict types to check (default: all)
+    * `:conflict_types` - Filter the returned findings (default: all). This call
+      validates the filter after detection, so an execution error can surface first.
     * `:pool` - Registered caller-owned pool (default: `:ex_maude_pool`)
   """
   @spec detect_conflicts([rule()], keyword()) :: {:ok, [conflict()]} | {:error, term()}
@@ -172,8 +168,8 @@ defmodule ExMaude.IoT do
   @doc """
   Detects only state conflicts in a set of rules.
 
-  State conflicts occur when two rules target the same device property
-  with incompatible values.
+  Includes conflicting writes to a shared environment key as well as
+  conflicting writes to a property on the same device.
 
   ## Examples
 
@@ -195,8 +191,7 @@ defmodule ExMaude.IoT do
   @doc """
   Detects only environment conflicts in a set of rules.
 
-  Environment conflicts occur when two rules produce opposing
-  environmental effects.
+  Two `:set_env` actions conflict when they assign different values to the same key.
   """
   @spec detect_env_conflicts([rule()], keyword()) :: {:ok, [conflict()]} | {:error, term()}
   def detect_env_conflicts(rules, opts \\ []) do
@@ -244,7 +239,8 @@ defmodule ExMaude.IoT do
         actions: [{:set_prop, "device-1", "power", "on"}]
       })
 
-      {:error, ["missing required field: id"]} = ExMaude.IoT.validate_rule(%{})
+      {:error, errors} = ExMaude.IoT.validate_rule(%{})
+      # Missing fields include id, thing_id, trigger and actions.
   """
   @spec validate_rule(rule()) :: :ok | {:error, [String.t()]}
   defdelegate validate_rule(rule), to: Validator
@@ -407,7 +403,8 @@ defmodule ExMaude.IoT do
   `:timeout` is the entire run deadline. `:max_response_bytes` and
   `:max_witness_bytes` bound returned evidence. `:assumptions` records caller
   assertions without treating them as measured facts. Receipt runs do not use
-  a shared pool and reject `:pool`.
+  a shared pool and reject `:pool`. This function validates `:conflict_types`
+  before starting the run.
   """
   @spec detect_conflicts_with_receipt([rule()], keyword()) ::
           {:ok, ExMaude.Verification.Receipt.t()} | {:error, ExMaude.Error.t() | term()}

@@ -1,25 +1,7 @@
 # ExMaude
 
-SearchRun parser v3 tolerates lexical layout in Maude's command echo while
-retaining the original query digest. Changed tokens and quoted content refuse;
-semantic pretty-printing outside this layout profile remains unsupported.
-See the [echo identity contract](docs/specs/search-command-echo.md).
-
-SearchRun also accepts an explicit absolute monotonic `:deadline_ms` shared
-across setup, startup, search, path retrieval and probing. Expired full receipts
-clear findings after worker retirement. Synchronous filesystem/parsing and
-cleanup latency do not have a hard real-time bound. Its caller-owned unlinked
-Port startup returns errors without terminating the caller and retires workers
-on owner loss. See the [deadline contract](docs/specs/search-run-deadline.md).
-Private model snapshots and executable-version children also retain ownership
-before worker readiness. Forced caller loss during identification or preloading
-retires native work and removes private snapshots. See
-[preparation ownership](docs/specs/search-preparation-ownership.md) for its scope.
-Executable identification must return a bounded nonempty UTF-8 label with no
-NUL before a worker starts. See the
-[version identity contract](docs/specs/search-version-identity.md).
-
-**Elixir bindings for the Maude formal verification system**
+Run [Maude](https://maude.cs.illinois.edu/) from Elixir to simplify terms,
+explore state transitions and check automation rules.
 
 [![Hex.pm](https://img.shields.io/hexpm/v/ex_maude.svg)](https://hex.pm/packages/ex_maude) [![Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/ex_maude) [![CI](https://github.com/futhr/ex_maude/actions/workflows/ci.yml/badge.svg)](https://github.com/futhr/ex_maude/actions/workflows/ci.yml) [![Coverage](https://codecov.io/gh/futhr/ex_maude/branch/main/graph/badge.svg)](https://codecov.io/gh/futhr/ex_maude) [![License: MIT](https://img.shields.io/github/license/futhr/ex_maude)](https://opensource.org/licenses/MIT)
 
@@ -31,80 +13,14 @@ NUL before a worker starts. See the
 
 ## Overview
 
-ExMaude provides a high-level Elixir API for interacting with [Maude](https://maude.cs.illinois.edu/),
-a formal specification language based on rewriting logic. Use ExMaude for:
+In a Maude model, equations describe how to simplify an expression. Rewrite
+rules describe how a system can change. ExMaude lets you apply those rules
+one step at a time or search for a particular state. The [quick start](#quick-start)
+shows how the search depth affects which states you can find.
 
-- **Term Reduction** - Simplify expressions using equational logic
-- **State Space Search** - Explore reachable states in system models  
-- **Formal Verification** - Verify properties of concurrent and distributed systems
-- **IoT Rule Conflict Detection** - Detect conflicts in physical-IoT automation rules
-- **AI Rule Conflict Detection** - Verify multi-tenant agent policies, capability grants,
-  sovereignty, authority levels, and approval gates
-
----
-
-## Why Maude Instead of Native Erlang?
-
-Maude isn't "better Erlang"; it solves a different problem.
-
-Erlang is excellent for building concurrent, fault-tolerant applications. Maude
-is special because it treats your system as mathematics: states are terms,
-behavior is expressed as rewrite rules, and properties can be explored
-systematically.
-
-For ExMaude's IoT use case, Maude provides:
-
-- **Declarative rules** - Describe what transitions mean instead of writing
-  control flow
-- **Equational reasoning** - Automatically normalize values using equations,
-  including reasoning modulo properties such as associativity and commutativity
-- **State-space search** - Explore many possible rule applications and execution
-  orders, not merely one execution
-- **Formal verification** - Check reachability, invariants, deadlocks, and
-  potentially model-check temporal properties
-- **Executable specifications** - Run and analyze the same formal model
-
-For AI rules, ExMaude checks structured policies against its explicit Maude model. An AI model may propose different actions, while
-Maude checks each structured rule or action for capability, authority,
-sovereignty, approval, and cross-rule conflicts. It can explore nondeterministic
-execution paths—what *could* happen—without estimating how probable each path
-is. Probability and model-confidence scoring remain outside the current AI-rule
-module. Verification results depend on the predicates and transitions represented
-in that model.
-
-You could implement the conflict detector in native Erlang, but you would also
-need to implement—and trust—your own term-rewriting engine, canonicalization
-rules, nondeterministic search, cycle detection, and possibly a model checker.
-That becomes a substantial verification project by itself.
-
-Maude's biggest advantage is when the question is:
-
-> Can this happen under any valid sequence of rule applications?
-
-Native Erlang is generally preferable when the question is simply:
-
-> Please execute this known application workflow efficiently.
-
-There are costs: an external process, serialization and parsing overhead,
-another language to maintain, and a less familiar ecosystem. Maude earns its
-place where formal reasoning and nondeterministic exploration are central;
-ordinary application behavior should remain in Elixir/Erlang.
-
----
-
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| **Port-based IPC** | Efficient communication via Erlang Ports |
-| **Worker Pool** | Concurrent operations via Poolboy |
-| **High-level API** | `reduce/3`, `rewrite/3`, `search/4`, and pool-wide module loading |
-| **Output Parsing** | Structured parsing of Maude results |
-| **Telemetry** | Built-in observability events |
-| **IoT Module** | Formal conflict detection for physical-IoT automation rules |
-| **AI Module** | Formal conflict detection for AI agent policies (capability, sovereignty, authority, approval) |
-
----
+For [IoT automation](#iot-rule-conflict-detection) and
+[agent policies](#ai-rule-conflict-detection), the library ships with models
+that accept Elixir maps. You can also load your own Maude files.
 
 ## Installation
 
@@ -147,23 +63,40 @@ config :ex_maude, maude_path: "/usr/local/bin/maude"
 
 ## Quick Start
 
+In a fresh `iex -S mix` session, start a pool and try a reduction in Maude's
+built-in `NAT` module.
+
 ```elixir
-# In your application supervision tree:
-children = [
-  ExMaude.Pool.child_spec(pool_size: 4)
-]
+{:ok, supervisor} =
+  Supervisor.start_link([ExMaude.Pool.child_spec(pool_size: 2)], strategy: :one_for_one)
 
-# Reduce a term to normal form
 {:ok, "6"} = ExMaude.reduce("NAT", "1 + 2 + 3")
-
-# Search state space
-{:ok, solutions} = ExMaude.search("MY-MODULE", "initial", "goal", max_depth: 10)
-
-# Load a custom module
-:ok = ExMaude.load_file("/path/to/my-module.maude")
 ```
 
----
+Now load a model with two transitions. A single rewrite takes `start` to
+`middle`. Reaching `finish` takes two steps.
+
+```elixir
+:ok = ExMaude.load_module("""
+mod STAGES is
+  sort Stage .
+  ops start middle finish : -> Stage .
+  rl start => middle .
+  rl middle => finish .
+endm
+""")
+
+{:ok, "middle"} = ExMaude.rewrite("STAGES", "start", max_rewrites: 1)
+{:ok, []} = ExMaude.search("STAGES", "start", "finish", max_depth: 1)
+{:ok, [%{state_num: 2}]} = ExMaude.search("STAGES", "start", "finish", max_depth: 2)
+```
+
+The first search returns an empty list even though `finish` is reachable.
+Read an empty result in the context of the search bounds.
+
+Keep the pool running for the examples below. Call `Supervisor.stop(supervisor)`
+when you finish. ExMaude leaves supervision to the host application. Add
+`ExMaude.Pool.child_spec/1` to your application's supervision tree.
 
 ## Configuration
 
@@ -194,47 +127,30 @@ config :ex_maude,
 | `preload_modules` | `[Path.t()]` | `[]` | Modules loaded by every worker at startup |
 | `telemetry_include_commands` | `boolean()` | `false` | Include truncated Maude commands in server telemetry; opt in only when commands contain no secrets |
 
-ExMaude is a library application: it starts no processes automatically. Add
-`ExMaude.Pool.child_spec/1` wherever the pool belongs in your supervision tree.
-Pass `:name` when you need multiple independent pools, then select one with the
-`:pool` option accepted by `ExMaude.Pool` operations and the high-level API.
-Runtime module preloads are tracked independently for each named pool.
-
-By default the Port backend talks to `maude -interactive` over plain pipes — the same mode the C-Node and NIF backends use, and it needs no extra tooling. Set `use_pty: true` to wrap Maude in a PTY (`script`/`unbuffer`) instead.
+Pass `:name` to `ExMaude.Pool.child_spec/1` to run independent pools. Select
+one with `pool: name` on a command or module load. Each pool tracks its own
+runtime preloads.
 
 ### Backend Selection
 
-The Hex package does not contain Maude. Install it with `mix maude.install`,
-provide `MAUDE_PATH`, or keep `maude` on `PATH`.
-
-```elixir
-# Check available backends
-ExMaude.Backend.available_backends()
-#=> [:port]  # plus :cnode if maude_bridge is compiled, :nif if the NIF loaded
-
-# Configure before the pool starts
-config :ex_maude, backend: :cnode
-```
-
-Changing `:backend` does not replace workers already running in the pool.
-Restart the host application's affected pools after changing it.
-
----
+The default Port backend runs `maude -interactive` over pipes. Set
+`use_pty: true` to use a PTY wrapper (`script` or `unbuffer`). Check
+`ExMaude.Backend.available_backends/0` before selecting another
+[backend](#architecture). Restart affected pools after changing `:backend`.
 
 ## API Reference
 
 ### Term Operations
 
-```elixir
-# Reduce using equations (deterministic)
-ExMaude.reduce(module, term, opts \\ [])
+| Function | Use it to |
+|----------|-----------|
+| `ExMaude.parse/3` | Inspect the sort and parsed term before reduction |
+| `ExMaude.reduce/3` | Compute a normal form using equations |
+| `ExMaude.rewrite/3` | Follow a sequence of rewrites, optionally limited by `:max_rewrites` |
+| `ExMaude.search/4` | Find states matching a pattern within `:max_depth` and `:max_solutions` |
 
-# Rewrite using rules and equations
-ExMaude.rewrite(module, term, opts \\ [])
-
-# Search state space
-ExMaude.search(module, initial, pattern, opts \\ [])
-```
+`search/4` returns solutions without a completion status. For a record of what
+the search covered, see [Search receipts](#search-receipts).
 
 ### Module Loading
 
@@ -255,11 +171,11 @@ endfm
 """, pool: :verification_pool)
 ```
 
-Use `preload_modules` for modules known when the pool starts. For dynamic
-paths, `ensure_file_loaded/2` serializes the first pool-wide load and remembers
-source paths for replacement workers; keep those files available. String modules
-use private temporary files removed when the pool exits; `load_file/2` deliberately
-broadcasts every call and is appropriate when an explicit reload is required.
+Use `preload_modules` for files known at startup. For dynamic files,
+`ensure_file_loaded/2` reads and hashes the file on each call. It skips the
+broadcast only when every current worker has loaded that path and content.
+Keep files available for replacement workers. `load_module/2` keeps its
+temporary files until the pool exits.
 
 ### Direct Execution
 
@@ -273,12 +189,35 @@ broadcasts every call and is appropriate when an explicit reload is required.
 
 ---
 
+## Search receipts
+
+`ExMaude.Verification.SearchRun.run/3` takes model bytes, a structured query
+and an executable path. It runs in an isolated Port worker and retrieves the
+first solution's path in that session. Inspect the receipt's termination reason
+before drawing conclusions. A completed bounded search covers the requested
+bound. A cutoff, timeout or parsing error leaves the question open.
+
+- Use an absolute monotonic [deadline](docs/specs/search-run-deadline.md)
+  to share a time budget across setup, search and path retrieval. Filesystem
+  work and cleanup can delay the return.
+- For [cancellation](docs/specs/search-run-cancellation.md), supply a single-use
+  `ExMaude.Verification.Cancellation` process and await the run's receipt.
+  [Preparation ownership](docs/specs/search-preparation-ownership.md) covers
+  cleanup when a caller exits before the worker is ready.
+- The [version label](docs/specs/search-version-identity.md) identifies the
+  selected executable's reported version. The [command echo check](docs/specs/search-command-echo.md)
+  permits changes in layout while preserving tokens, quoted text and the
+  original query digest.
+- `ExMaude.Verification.Path.decode/3` returns ordered nodes and edges from a
+  [complete printed path](docs/specs/structured-search-paths.md). Its limits
+  apply to decoding. It does not independently verify each transition.
+
 ## IoT Rule Conflict Detection
 
-ExMaude includes a Maude model for four useful IoT conflict categories. Its
-rule schema is inspired by the categories discussed in the
-[AutoIoT paper](https://arxiv.org/abs/2411.10665), but it is a smaller custom
-model rather than an implementation of the paper's full system.
+The bundled model compares pairs of rules for conflicting writes and possible
+cascades. Its four categories draw on the
+[AutoIoT paper](https://arxiv.org/abs/2411.10665). Here two rules assign
+different values to the same light.
 
 ```elixir
 rules = [
@@ -298,7 +237,7 @@ rules = [
   }
 ]
 
-{:ok, conflicts} = ExMaude.IoT.detect_conflicts(rules)
+{:ok, [%{type: :state_conflict}]} = ExMaude.IoT.detect_conflicts(rules)
 
 # Run an isolated check with an attributable receipt
 {:ok, receipt} = ExMaude.IoT.detect_conflicts_with_receipt(rules)
@@ -311,12 +250,15 @@ receipt.execution.findings    # findings from the four bundled checks
 
 | Type | Description |
 |------|-------------|
-| **State Conflict** | Same device, incompatible state changes |
-| **Environment Conflict** | Opposing environmental effects |
-| **State Cascading** | Rule output triggers conflicting rule |
-| **State-Env Cascading** | Combined cascading effects |
+| `:state_conflict` | Different values for the same device property or shared environment key |
+| `:env_conflict` | Different values for the same environment key |
+| `:state_cascade` | An action can trigger another rule |
+| `:state_env_cascade` | An environment write can trigger another rule |
 
-See `ExMaude.IoT` for the full rule schema, trigger types, and action types.
+The categories overlap. If two devices set the same environment key to
+different values, the model reports both `:state_conflict` and `:env_conflict`.
+These findings describe the rules. They do not establish that both triggers
+are reachable together. See `ExMaude.IoT` for the schema and filter options.
 
 `verify_safety_with_receipt/3` records a bounded search for a reachable bad
 state. `verify_liveness_with_receipt/3` records a bounded search for a terminal
@@ -339,9 +281,9 @@ return values are unchanged.
 
 ## AI Rule Conflict Detection
 
-ExMaude includes a Maude module for checking a defined AI-rule schema over
-agents, capability grants, tool invocations, sovereignty, authority levels,
-and approval gates.
+`ExMaude.AI` checks agent policies for conflicting tool calls, capability
+grants, jurisdiction restrictions and missing approvals. In this example,
+two rules control the same dosing tool.
 
 ```elixir
 rules = [
@@ -369,8 +311,11 @@ rules = [
 ]
 
 {:ok, conflicts} = ExMaude.AI.detect_conflicts(rules, jurisdictions: [:eu, :ch])
-# => [%{type: :approval_gate_bypass, rule1: "auto-dose", rule2: nil, ...}]
+[:approval_gate_bypass, :tool_call_conflict] = Enum.sort(Enum.map(conflicts, & &1.type))
 ```
+
+The `auto-dose` rule skips approval for a high-impact invocation. The two
+rules also call the same tool with different values for `ml`.
 
 ### Detected Conflict Types
 
@@ -461,6 +406,8 @@ end
 ### Example: Custom Handler
 
 ```elixir
+require Logger
+
 :telemetry.attach(
   "my-logger",
   [:ex_maude, :command, :stop],
@@ -478,26 +425,9 @@ For complete event documentation, see `ExMaude.Telemetry`.
 
 ## Architecture
 
-ExMaude uses a pluggable backend architecture, allowing different communication strategies:
-
-```
-                        ExMaude (Public API)
-                              │
-                    ExMaude.Backend (Behaviour)
-                              │
-        ┌─────────────────────┼─────────────────────┐
-        │                     │                     │
-        ▼                     ▼                     ▼
-ExMaude.Backend.Port   ExMaude.Backend.CNode   ExMaude.Backend.NIF
-        │                     │                     │
-        ▼                     ▼                     ▼
-  Pipes + Maude CLI   Erlang Distribution    Rust-managed Maude
-                      + maude_bridge         subprocess via Rustler
-```
-
-All three backends run Maude as a **separate OS process** — a Maude crash never
-takes down the BEAM. They differ in transport and in how much native code runs
-inside the BEAM itself:
+Each pool worker owns a persistent Maude session. `ExMaude.Maude` builds
+commands and parses responses. `ExMaude.Server` dispatches each command to the
+worker's backend. All three backends run Maude in a separate OS process.
 
 | Backend | Transport | Notes |
 |---------|-----------|-------|
@@ -505,114 +435,47 @@ inside the BEAM itself:
 | **C-Node** | Erlang distribution to a C bridge | Requires `epmd` and the compiled bridge |
 | **NIF** | Rustler NIF driving subprocess pipes | Rust runs in-BEAM; a native crash can crash the VM |
 
-### Module Overview
-
-```
-ExMaude
-    ├── ExMaude.Backend    Backend behaviour and selection
-    ├── ExMaude.Binary     Binary lookup and platform detection
-    ├── ExMaude.Maude      High-level command builders (reduce, rewrite, search)
-    ├── ExMaude.Pool       Poolboy worker pool management
-    ├── ExMaude.Server     Dispatches calls to each worker's backend
-    ├── ExMaude.Parser     Output parsing utilities
-    ├── ExMaude.Telemetry  Telemetry events and helpers
-    ├── ExMaude.IoT        IoT rule conflict detection (Things, Properties, Actions)
-    └── ExMaude.AI         AI rule conflict detection (Agents, Capabilities, Invocations)
-```
-
----
-
 ## Development
 
 ```bash
-mix setup # Setup
-mix test  # Run tests
-mix check --no-retry # Run all quality checks, including previously passing ones
-mix docs  # Generate documentation
+mix setup
+mix test
+mix test --include integration  # Requires Maude
+mix test.nif                    # Requires the Rust backend
+mix test.cnode                  # Starts Erlang distribution for the C bridge
+mix check --no-retry            # Run the full set of project checks
+mix docs
 ```
 
-### Running Benchmarks
-
-```bash
-mix bench              # Parser benchmarks
-mix bench.backends     # Benchmark every backend available in this VM
-mix bench.backends.all # Start distribution, then benchmark available backends
-```
-
-The C bridge builds automatically when a C compiler, Make, and Erlang's
-`erl_interface` are available. Set `EX_MAUDE_BUILD_CNODE=0` to skip it for a
-Port-only installation, or `EX_MAUDE_BUILD_CNODE=1` to require a build and
-surface missing tools as errors. `CC`, `CFLAGS`, and `LDFLAGS` can customize
-the native build.
-
-**C-Node Testing:**
-```bash
-mix test.cnode # Run C-Node integration tests
-```
-
-**Note:** C-Node requires:
-1. Compiled binary: `cd c_src && make`
-2. The `mix bench.backends.all` and `mix test.cnode` aliases automatically handle Erlang distribution
-
----
+The C bridge builds automatically when a C compiler, Make and Erlang's
+`erl_interface` are available. Set `EX_MAUDE_BUILD_CNODE=0` to skip it or
+`EX_MAUDE_BUILD_CNODE=1` to require it. Set `CC`, `CFLAGS` and `LDFLAGS` to
+customize the build.
 
 ## Performance
 
-ExMaude includes local benchmarks for parser, pool, and backend behavior.
+Measure with a representative model, response size and concurrency level.
+Keep the local reports in `bench/output/` with the source revision and
+toolchain used for each run.
 
-### Benchmark Results
-
-Benchmark reports are generated locally under `bench/output/` and stay outside
-version control. Retain a report with the exact source and toolchain cohort
-when using it for a performance claim.
-
-Backend performance depends on the Maude model, response size, platform, and
-concurrency. `mix bench.backends` starts each available worker before timing
-and writes a local comparison to `bench/output/backend_comparison.md`. Start
-with Port and change backend only when a workload-specific benchmark supports
-the choice.
-
-`mix bench.search_run` checks a bounded search and same-session path before
-timing isolated runs. Its `bench/output/search_run.json` report records the
-selected executable and model digests, environment and observed durations;
-it makes no cross-machine performance claim.
-
-`Verification.SearchRun.run/3` accepts an explicit, host-started
-`Verification.Cancellation` PID. Each instance belongs to one run; recorded
-requests produce a typed cancelled receipt after worker retirement and closure.
-See [the cancellation contract](docs/specs/search-run-cancellation.md) for
-startup limits, race behavior and supervision. `mix bench.search_cancellation`
-retains five correctness-gated startup/retirement smoke samples.
-
-`Verification.Path.decode/3` structures complete returned Port paths into all
-ordered nodes and edges, retaining exact bytes identity and printed rules.
-Its explicit limits bound decoding; it does not prove transitions or bound
-native search exploration. See [the structured-path contract](docs/specs/structured-search-paths.md).
-`mix bench.search_paths` measures 30 public decodes over a checked actual Maude
-path, with startup and full result checks outside the measured intervals.
-
-`Verification.Version.decode/1` validates measured executable-version bytes
-and strips ASCII edge layout. It preserves the remaining opaque label;
-executable selection belongs to the host. `mix bench.search_version` retains
-30 decoder-only samples after an actual finite Maude completion and refusal
-checks. The command makes no latency or memory threshold claim.
-
-### Running Benchmarks
-
-See [Development](#development) section for benchmark commands.
-
----
+| Command | What it measures |
+|---------|------------------|
+| `mix bench` | Parser performance |
+| `mix bench.backends` | Available backends after worker startup |
+| `mix bench.backends.all` | The same comparison with Erlang distribution enabled |
+| `mix bench.search_run` | Isolated bounded searches with same-session path retrieval |
+| `mix bench.search_cancellation` | Five startup and retirement samples |
+| `mix bench.search_paths` | Thirty decodes of a path returned by Maude |
+| `mix bench.search_version` | Thirty version decodes, excluding executable startup |
 
 ## Interactive Notebooks
 
-Explore ExMaude interactively with Livebook:
-
-The notebooks form a learning path — follow them in order for a gradual introduction to Maude and formal verification:
+Open a notebook in Livebook. Start with Quick Start if you are new to Maude.
 
 | Notebook | Description | Livebook |
 |----------|-------------|----------|
-| [Quick Start](notebooks/quickstart.livemd) | First contact: reduce, parse, modules, error handling | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Fquickstart.livemd) |
-| [Term Rewriting](notebooks/rewriting.livemd) | Equations vs rules, search, and your first verification | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Frewriting.livemd) |
+| [Quick Start](notebooks/quickstart.livemd) | Reductions, parsing, modules and error handling | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Fquickstart.livemd) |
+| [Term Rewriting](notebooks/rewriting.livemd) | Equations, rules and bounded searches | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Frewriting.livemd) |
 | [Advanced Usage](notebooks/advanced.livemd) | IoT rule-conflict detection, custom modules, pooling, telemetry | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Fadvanced.livemd) |
 | [AI Rules](notebooks/ai-rules.livemd) | Conflict detection for AI agent policies | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Fai-rules.livemd) |
 | [Benchmarks](notebooks/benchmarks.livemd) | Latency, concurrency, and how verification cost scales | [![Run in Livebook](https://livebook.dev/badge/v1/pink.svg)](https://livebook.dev/run?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffuthr%2Fex_maude%2Fmain%2Fnotebooks%2Fbenchmarks.livemd) |

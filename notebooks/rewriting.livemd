@@ -45,7 +45,7 @@ This gives you three operations:
 
 * `reduce` — apply equations until nothing changes (the **normal form**)
 * `rewrite` — apply rules (and equations), following *one* possible path
-* `search` — explore **every** possible path, breadth-first
+* `search` — find matching states within the search bounds
 
 `search` is what turns Maude from a calculator into a verification tool, and it's where this notebook is headed.
 
@@ -118,7 +118,7 @@ Each solution is a map:
 * `:state_num` — Maude's internal id for the state (state `0` is the initial term)
 * `:substitution` — what each pattern variable was bound to
 
-Three solutions, as expected: `red`, `green`, and `yellow` are all reachable, and nothing else is. For a three-state cycle that's obvious — but the same call scales to systems with millions of states.
+The search returns `red`, `green` and `yellow`. Each has one outgoing rule, and the final rule returns to `red`.
 
 ### Search Arrows
 
@@ -147,7 +147,7 @@ ExMaude.search("TRAFFIC-LIGHT", "red", "L:Light",
 )
 ```
 
-The empty list is a *proof*: search visited the entire state space and found no state without an exit. The light can never get stuck. Reading "no solutions" as "property verified" is the fundamental trick of model checking — you search for the bad thing, and celebrate when you don't find it.
+Maude found no terminal state within the bound. Here we can also inspect the full cycle. Every one of the three colors has a successor. In a larger model, an empty list alone cannot tell you whether the search covered every reachable state.
 
 ## Counters and Conditions
 
@@ -246,13 +246,13 @@ initial = "p(1, 2) p(2, 1)"
 ExMaude.search("PETRI-NET", initial, "M:Marking", max_solutions: 10, max_depth: 10)
 ```
 
-Four states — the 3 tokens distributed every possible way. Which suggests an *invariant*: tokens are moved, never created or destroyed. Verify it by searching for a violation, a reachable marking with **four** tokens:
+The four markings distribute three tokens across two places. Can we reach a marking with four tokens in the first place and none in the second?
 
 ```elixir
 ExMaude.search("PETRI-NET", initial, "p(1, 4) p(2, 0)", max_solutions: 1, max_depth: 100)
 ```
 
-No solutions: the search covered every reachable state, so token conservation is *proven* for this system — not tested on a few examples, proven for all executions. That's the difference between testing and model checking, in one empty list.
+This search rules out one specific marking within the bound. To see why the total is always three, inspect the rules. Each move subtracts one token from one place and adds one to the other. The total starts at three and every step preserves it.
 
 ## Working with Results
 

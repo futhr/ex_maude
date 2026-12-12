@@ -148,33 +148,36 @@ rules = [
     priority: 1}
 ]
 
-{:ok, conflicts} = ExMaude.IoT.detect_conflicts(rules)
-# [%{type: :state_conflict, rule1: "r1", rule2: "r2", reason: _}]
+{:ok, [%{type: :state_conflict, rule1: "r1", rule2: "r2"}]} =
+  ExMaude.IoT.detect_conflicts(rules)
 ```
 
-Types: `:state_conflict`, `:env_conflict`, `:state_cascade`,
-`:state_env_cascade`. Validate first with `ExMaude.IoT.validate_rules/1`.
+A rule pair can produce multiple findings. Different values for the same
+environment key produce both `:state_conflict` and `:env_conflict`. The model
+also checks `:state_cascade` and `:state_env_cascade`. Use
+`ExMaude.IoT.validate_rules/1` to check inputs without running Maude.
 
 ### Bounded verification
 
 ```elixir
-# Safety: is a bad world reachable?
-{:ok, :unverified} |
-{:error, {:counterexample, sols}} | {:error, err} =
-  ExMaude.IoT.verify_safety(rules,
-    {:thing_state, "door", "state", "error"},
-    initial_state: [{:thing_state, "door", "motion", true}],
-    max_depth: 50, timeout: 30_000)
+case ExMaude.IoT.verify_safety(rules, {:thing_state, "light-1", "state", "on"},
+       initial_state: [{:thing_state, "light-1", "motion", true}],
+       max_depth: 50, timeout: 30_000) do
+  {:error, {:counterexample, solutions}} -> {:reachable, solutions}
+  {:ok, :unverified} -> :inconclusive
+  {:error, reason} -> {:error, reason}
+end
 
-# Liveness: does every terminal world reach the goal?
-{:error, :deadlock_possible} | {:ok, :unverified} | {:error, err} =
-  ExMaude.IoT.verify_liveness(rules,
-    {:thing_state, "door", "state", "notified"})
+case ExMaude.IoT.verify_liveness(rules, {:thing_state, "light-1", "state", "on"}) do
+  {:error, :deadlock_possible} -> :terminal_state_missing_goal
+  {:ok, :unverified} -> :inconclusive
+  {:error, reason} -> {:error, reason}
+end
 ```
 
-`{:ok, :unverified}` = the bounded search found no counterexample or the
-backend was unavailable/timed out; it is no positive proof. Validation,
-encoding, and module errors surface as `{:error, _}`.
+Treat `{:ok, :unverified}` as inconclusive. The search may have reached its
+bound without finding a counterexample, timed out or lost its backend.
+Validation, encoding and module errors return `{:error, _}`.
 
 ### AI agent policies
 
@@ -205,11 +208,13 @@ starting a replacement (expect a follow-up `:server :start`).
 ### Errors
 
 ```elixir
-{:error, %ExMaude.Error{type: type, message: msg}} = result
-# type ∈ :timeout | :busy | :maude_crash | :parse_error |
-#        :module_not_found | :syntax_error | :pool_error | ...
-ExMaude.Error.recoverable?(err)  # true for :timeout, :maude_crash
+error = ExMaude.Error.timeout(5_000)
+%ExMaude.Error{type: :timeout, message: message} = error
+true = ExMaude.Error.recoverable?(error)
 ```
+
+Use `error.type` to handle the failure and `message` for display. Before
+retrying, check that repeating the command is appropriate for the session.
 
 ### Installing Maude
 

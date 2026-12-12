@@ -30,14 +30,7 @@ end
 
 ## Introduction
 
-[ExMaude](https://github.com/futhr/ex_maude) is an Elixir client for [Maude](https://maude.cs.illinois.edu/), a language and system for *rewriting logic*. Where Elixir programs describe **how** to compute, a Maude specification describes **what is true** about a system: which expressions are equal, and which state transitions are possible. Maude can then compute with those facts — simplifying expressions, running state machines, and exhaustively exploring every reachable state to prove properties.
-
-That last part is the superpower. Maude excels at:
-
-* **Term rewriting** — reducing expressions to their simplest form
-* **Equational reasoning** — computing with algebraic laws instead of hand-written algorithms
-* **State space exploration** — searching every possible execution of a system
-* **Formal verification** — proving that bad states can never be reached
+[Maude](https://maude.cs.illinois.edu/) uses equations to simplify expressions and rewrite rules to describe possible state changes. In this notebook you will reduce numbers, define a two-state model and ask Maude which states it can reach.
 
 This notebook covers the basic ExMaude API. The [Term Rewriting](rewriting.livemd) notebook then builds up the Maude concepts step by step, and [Advanced Usage](advanced.livemd) applies them to real rule-conflict detection.
 
@@ -53,7 +46,7 @@ The most fundamental operation is `reduce`: give Maude a module and a **term** (
 ExMaude.reduce("NAT", "1 + 1")
 ```
 
-Every ExMaude call returns `{:ok, result}` or `{:error, reason}` — the result of a reduce is the normal form as a string:
+`ExMaude.reduce/3` returns `{:ok, normal_form}` with the result as a string, or `{:error, reason}`. Loading a module returns `:ok` on success.
 
 ```elixir
 ExMaude.reduce("NAT", "2 * 3 + 4")
@@ -65,7 +58,7 @@ Other built-in modules work the same way. `INT` adds negative numbers:
 ExMaude.reduce("INT", "-5 + 10")
 ```
 
-Even large computations are fast — Maude is a mature interpreter with decades of optimization behind it:
+Natural numbers can exceed the range of a 64-bit integer.
 
 ```elixir
 ExMaude.reduce("NAT", "2 ^ 64")
@@ -85,7 +78,7 @@ The `NzNat:` prefix is Maude telling you the term's sort is *non-zero natural nu
 ExMaude.parse("NAT", "invalid syntax here")
 ```
 
-## Equations vs Rules: a Teaser
+## Equations and rewrite rules
 
 Maude has two kinds of laws. **Equations** state that two things are equal — `reduce` applies them. **Rules** state that one state can *transition* to another — `rewrite` applies those. Here is a two-state system, loaded from a string:
 
@@ -128,7 +121,7 @@ ExMaude.reduce("STRING", ~s{substr("Hello World", 0, 5)})
 
 ## Error Handling
 
-Everything returns tagged tuples, so the usual Elixir patterns apply:
+Pattern match on the result of a reduction to handle both success and failure.
 
 ```elixir
 case ExMaude.reduce("NAT", "1 + 1") do
@@ -171,7 +164,7 @@ ExMaude.execute("reduce in NAT : 10 * 10 .")
 
 ## Under the Hood
 
-ExMaude runs Maude as a pool of separate OS processes, so a Maude crash can never take down the BEAM, and concurrent callers each get their own interpreter:
+Each worker runs its own Maude session. Callers share a pool of workers and may have to wait for a free session.
 
 ```elixir
 ExMaude.Pool.status()
@@ -185,7 +178,7 @@ ExMaude.version()
 
 Follow the notebooks in this order for a gradual introduction:
 
-1. [Term Rewriting](rewriting.livemd) — equations vs rules, writing your own modules, and `search`: the exhaustive state exploration that makes verification possible
+1. [Term Rewriting](rewriting.livemd) — equations vs rules, writing your own modules, and `search`: searching for reachable states
 2. [Advanced Usage](advanced.livemd) — custom modules in practice, IoT rule-conflict detection, pooling, telemetry
 3. [AI Rules](ai-rules.livemd) — conflict detection for AI agent policies: capabilities, approval gates, sovereignty
 4. [Benchmarks](benchmarks.livemd) — what performance to expect, and how verification cost scales

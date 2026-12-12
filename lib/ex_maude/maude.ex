@@ -1,22 +1,11 @@
 defmodule ExMaude.Maude do
   @moduledoc """
-  High-level API for interacting with Maude.
-
-  This module provides convenient functions for common Maude operations,
-  handling pool management, command formatting, and response parsing internally.
+  Builds commands, checks out a pool worker and parses Maude's responses.
+  `ExMaude` delegates its term and module operations here.
 
   ## Examples
 
-      # Reduce a term to normal form
       {:ok, "6"} = ExMaude.Maude.reduce("NAT", "1 + 2 + 3")
-
-      # Rewrite using rules
-      {:ok, result} = ExMaude.Maude.rewrite("MY-MOD", "initial-state")
-
-      # Search state space
-      {:ok, solutions} = ExMaude.Maude.search("MY-MOD", "init", "goal")
-
-      # Execute raw command
       {:ok, output} = ExMaude.Maude.execute("show module NAT .")
 
   ## Telemetry
@@ -72,8 +61,8 @@ defmodule ExMaude.Maude do
 
   ## Examples
 
-      ExMaude.Maude.rewrite("MY-MOD", "initial-state", max_rewrites: 100)
-      #=> {:ok, "final-state"}
+      :ok = ExMaude.Maude.load_module("mod STEP is sort S . ops a b : -> S . rl a => b . endm")
+      {:ok, "b"} = ExMaude.Maude.rewrite("STEP", "a", max_rewrites: 1)
 
   ## Options
 
@@ -95,11 +84,11 @@ defmodule ExMaude.Maude do
 
   ## Examples
 
-      ExMaude.Maude.search("MY-MOD", "init", "goal")
-      #=> {:ok, [%{solution: 1, state_num: 5, substitution: %{}}]}
+      ExMaude.Maude.search("NAT", "0", "N:Nat")
+      #=> {:ok, [%{solution: 1, state_num: 0, substitution: %{"N:Nat" => "0"}}]}
 
-      ExMaude.Maude.search("MY-MOD", "init", "S:State", condition: "property(S)")
-      #=> {:ok, [%{solution: 1, state_num: 3, substitution: %{"S:State" => "s1"}}]}
+      ExMaude.Maude.search("NAT", "0", "N:Nat", condition: "N:Nat > 0")
+      #=> {:ok, []}
 
   ## Options
 
@@ -292,7 +281,7 @@ defmodule ExMaude.Maude do
       #=> {:ok, "fmod NAT is ..."}
 
       ExMaude.Maude.execute("parse in NAT : 1 + 2 .")
-      #=> {:ok, "1 + 2"}
+      #=> {:ok, "NzNat: 1 + 2"}
   """
   @spec execute(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def execute(command, opts \\ []) do
@@ -373,7 +362,7 @@ defmodule ExMaude.Maude do
   ## Examples
 
       ExMaude.Maude.parse("NAT", "1 + 2 + 3")
-      #=> {:ok, "1 + (2 + 3)"}
+      #=> {:ok, "NzNat: 1 + 2 + 3"}
   """
   @spec parse(String.t(), String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def parse(module, term, opts \\ []) do

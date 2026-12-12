@@ -79,18 +79,16 @@ ExMaude.reduce("COUNTER", "value(dec(counter(0)))")
 ExMaude.load_file(ExMaude.iot_rules_path())
 ```
 
-> **Tip** — on code paths that can run concurrently (web requests, jobs), use `ExMaude.ensure_file_loaded/2` instead: it loads the file at most once per pool, safely under concurrency.
+When requests can arrive concurrently, use `ExMaude.ensure_file_loaded/2`. It checks the current file contents against every worker in the pool before deciding whether to reload.
 
 ## IoT Conflict Detection
 
-Home-automation and IoT platforms accumulate rules — "if motion, light on", "after 23:00, light off" — written by different people at different times. Individually each rule is sensible; *together* they can fight, flap devices on and off, and page whoever is on call. `ExMaude.IoT` translates a rule set into a Maude specification and searches it for conflicts **before deployment**.
+Suppose a motion sensor turns on a hallway light and a schedule turns it off after 23:00. What happens when someone walks by at 23:30? The bundled model compares the rules for conflicting writes and possible cascades. It draws on four categories from the [AutoIoT paper](https://arxiv.org/abs/2411.10665).
 
-The model is inspired by the conflict categories of the [AutoIoT paper](https://arxiv.org/abs/2411.10665) (it is an ExMaude-specific model, not an implementation of the paper's full analysis). It detects four types:
-
-1. **State conflict** — two rules can drive the same device property to incompatible values
-2. **Environment conflict** — two rules produce opposing environmental effects (heating vs cooling)
-3. **State cascade** — one rule's action triggers another rule, forming an unplanned chain
-4. **State-environment cascade** — a chain that runs through the environment (rule A changes temperature, temperature triggers rule B)
+1. A **state conflict** assigns different values to one device property or shared environment key.
+2. An **environment conflict** assigns different values to one environment key. This pair also has a state conflict.
+3. A **state cascade** occurs when an action can trigger another rule.
+4. A **state-environment cascade** occurs when an environment write can trigger another rule.
 
 ### Rules as Data
 
@@ -104,7 +102,7 @@ A rule is a plain map. Triggers and actions use tagged tuples:
   thing_id: "light-1",                              # the device this rule belongs to
   trigger: {:prop_eq, "motion", true},              # when does it fire?
   actions: [{:set_prop, "light-1", "state", "on"}], # what does it do?
-  priority: 1                                       # tie-breaking priority
+  priority: 1                                       # optional, defaults to 1
 }
 ```
 
@@ -112,7 +110,7 @@ Triggers compose with `{:and, t1, t2}` / `{:or, t1, t2}`, and compare with `:pro
 
 ### Detecting a Conflict
 
-Two perfectly reasonable rules — motion turns the hallway light *on*; after 23:00 the light goes *off*. Now imagine someone walking by at 23:30:
+Both rules below write to `light-1`.
 
 ```elixir
 rules = [
@@ -135,11 +133,11 @@ rules = [
 ExMaude.IoT.detect_conflicts(rules)
 ```
 
-Maude found the fight: both rules target `light-1`'s `state` property with different values, so there are conditions under which the light flaps. Each conflict comes back as a map with the `:type` (one of the four categories), the ids of the two rules involved, and a human-readable `:reason`.
+The returned conflict names both rules and the reason for the finding. They write different values to `light-1`'s `state` property. The check compares actions without deciding when the triggers will occur together.
 
-### Fixing It — and Proving the Fix
+### Checking a revised rule
 
-The verifier doesn't just complain; it lets you *prove* a fix. Resolve the fight by making the night rule dim the light instead of switching it off — the two rules now touch different properties:
+Suppose dimming the light at night is acceptable. Change the night rule to set `brightness` while the motion rule still sets `state`. This changes what the automation does, so the intended behavior matters.
 
 ```elixir
 fixed_rules = [
@@ -162,7 +160,7 @@ fixed_rules = [
 ExMaude.IoT.detect_conflicts(fixed_rules)
 ```
 
-`{:ok, []}` — no conflict of any of the four types exists between these rules, for *any* combination of sensor values. That's the verification workflow in miniature: **detect → fix → prove clean**, all before anything touches production.
+`{:ok, []}` means none of the four checks matched the revised pair. Whether the room is bright enough for a person walking through it is outside this model.
 
 ### Compound Triggers and Cascades
 
@@ -256,16 +254,12 @@ ExMaude.show_module("COUNTER")
 ExMaude.list_modules()
 ```
 
-And `execute/1` sends any raw Maude command — the whole language is reachable when you need it:
+Send one command per `execute/1` call so each reply corresponds to one command.
 
 ```elixir
-commands = """
-reduce in NAT : 1 + 1 .
-reduce in NAT : 2 * 3 .
-reduce in INT : -5 + 10 .
-"""
-
-ExMaude.execute(commands)
+for command <- ["reduce in NAT : 1 + 1 .", "reduce in NAT : 2 * 3 .", "reduce in INT : -5 + 10 ."] do
+  ExMaude.execute(command)
+end
 ```
 
 ## Next Steps
