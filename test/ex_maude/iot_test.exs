@@ -140,10 +140,9 @@ defmodule ExMaude.IoTTest do
     end
   end
 
-  # Integration tests require Maude
-  @moduletag :integration
-
   describe "detect_conflicts/2 integration" do
+    @describetag :integration
+
     test "detects state conflict when two rules target same property", %{maude_available: true} do
       rules = [
         %{
@@ -162,16 +161,10 @@ defmodule ExMaude.IoTTest do
         }
       ]
 
-      {:ok, conflicts} = IoT.detect_conflicts(rules)
+      assert {:ok, [%{type: :state_conflict, rule1: first, rule2: second}]} =
+               IoT.detect_conflicts(rules)
 
-      assert conflicts != []
-
-      state_conflicts = Enum.filter(conflicts, &(&1.type == :state_conflict))
-      assert state_conflicts != []
-
-      conflict = hd(state_conflicts)
-      assert conflict.rule1 in ["motion-light", "night-mode"]
-      assert conflict.rule2 in ["motion-light", "night-mode"]
+      assert Enum.sort([first, second]) == ["motion-light", "night-mode"]
     end
 
     test "survives property values containing quotes", %{maude_available: true} do
@@ -186,32 +179,28 @@ defmodule ExMaude.IoTTest do
         }
       ]
 
-      assert {:ok, conflicts} = IoT.detect_conflicts(rules)
-      assert is_list(conflicts)
+      assert {:ok, []} = IoT.detect_conflicts(rules)
     end
 
-    test "detects environment conflict with opposing env effects", %{maude_available: true} do
+    test "opposing writes to one shared environment key match both checks" do
       rules = [
-        %{
-          id: "cool-room",
-          thing_id: "window-1",
-          trigger: {:env_gt, "temperature", 25},
-          actions: [{:set_env, "window_state", "open"}],
-          priority: 1
-        },
-        %{
-          id: "quiet-mode",
-          thing_id: "window-1",
-          trigger: {:env_gt, "noise", 60},
-          actions: [{:set_env, "window_state", "closed"}],
-          priority: 1
-        }
+        %{id: "a", thing_id: "one", trigger: {:always}, actions: [{:set_env, "mode", "heat"}]},
+        %{id: "b", thing_id: "two", trigger: {:always}, actions: [{:set_env, "mode", "cool"}]}
       ]
 
-      {:ok, conflicts} = IoT.detect_conflicts(rules)
+      for ordered <- [rules, Enum.reverse(rules)] do
+        assert {:ok, conflicts} = IoT.detect_conflicts(ordered)
+        assert Enum.sort(Enum.map(conflicts, & &1.type)) == [:env_conflict, :state_conflict]
+        assert Enum.all?(conflicts, &(Enum.sort([&1.rule1, &1.rule2]) == ["a", "b"]))
 
-      env_conflicts = Enum.filter(conflicts, &(&1.type == :env_conflict))
-      assert env_conflicts != []
+        assert {:ok, receipt} = IoT.detect_conflicts_with_receipt(ordered)
+        assert receipt.execution.completion == :bounded_complete
+        assert Enum.sort(receipt.execution.findings) == Enum.sort(conflicts)
+      end
+
+      [a, b] = rules
+      assert {:ok, []} = IoT.detect_conflicts([a, %{b | actions: a.actions}])
+      assert {:ok, []} = IoT.detect_conflicts([a, %{b | actions: [{:set_env, "other", "cool"}]}])
     end
 
     test "detects state cascade when rule output triggers another", %{maude_available: true} do
@@ -364,6 +353,8 @@ defmodule ExMaude.IoTTest do
   end
 
   describe "detect_state_conflicts/2 integration" do
+    @describetag :integration
+
     test "only returns state conflicts", %{maude_available: true} do
       rules = [
         %{
@@ -382,15 +373,16 @@ defmodule ExMaude.IoTTest do
         }
       ]
 
-      {:ok, conflicts} = IoT.detect_state_conflicts(rules)
+      assert {:ok, [%{type: :state_conflict, rule1: first, rule2: second}]} =
+               IoT.detect_state_conflicts(rules)
 
-      assert Enum.all?(conflicts, fn c ->
-               c.type == :state_conflict
-             end)
+      assert Enum.sort([first, second]) == ["r1", "r2"]
     end
   end
 
   describe "detect_env_conflicts/2 integration" do
+    @describetag :integration
+
     test "only returns environment conflicts", %{maude_available: true} do
       rules = [
         %{
@@ -409,15 +401,16 @@ defmodule ExMaude.IoTTest do
         }
       ]
 
-      {:ok, conflicts} = IoT.detect_env_conflicts(rules)
+      assert {:ok, [%{type: :env_conflict, rule1: first, rule2: second}]} =
+               IoT.detect_env_conflicts(rules)
 
-      assert Enum.all?(conflicts, fn c ->
-               c.type == :env_conflict
-             end)
+      assert Enum.sort([first, second]) == ["r1", "r2"]
     end
   end
 
   describe "detect_cascade_conflicts/2 integration" do
+    @describetag :integration
+
     test "detects rule chains", %{maude_available: true} do
       rules = [
         %{
@@ -436,17 +429,11 @@ defmodule ExMaude.IoTTest do
         }
       ]
 
-      {:ok, conflicts} = IoT.detect_cascade_conflicts(rules)
-
-      cascade_types = [:state_cascade, :state_env_cascade]
-
-      assert Enum.all?(conflicts, fn c ->
-               c.type in cascade_types
-             end)
+      assert {:ok, [%{type: :state_cascade, rule1: "trigger-rule", rule2: "chained-rule"}]} =
+               IoT.detect_cascade_conflicts(rules)
     end
   end
 
-  # Additional unit tests (no Maude required)
   describe "validate_rule/1 additional edge cases" do
     test "accepts rule with empty actions list" do
       rule = %{
@@ -577,6 +564,8 @@ defmodule ExMaude.IoTTest do
   end
 
   describe "verify_safety/3 integration" do
+    @describetag :integration
+
     test "reports a counterexample when a bad state is reachable", %{maude_available: true} do
       rules = [
         %{
@@ -594,7 +583,7 @@ defmodule ExMaude.IoTTest do
                )
     end
 
-    test "reports safe when the bad state is unreachable (oscillation)", %{
+    test "a bounded search through an oscillation remains unverified", %{
       maude_available: true
     } do
       rules = [
@@ -659,7 +648,11 @@ defmodule ExMaude.IoTTest do
   end
 
   describe "verify_liveness/3 integration" do
-    test "reports live when every terminal state reaches the goal", %{maude_available: true} do
+    @describetag :integration
+
+    test "a terminal state satisfying the goal leaves liveness unverified", %{
+      maude_available: true
+    } do
       rules = [
         %{
           id: "r1",
@@ -728,30 +721,11 @@ defmodule ExMaude.IoTTest do
   end
 
   describe "verification failure discrimination" do
-    test "a rule that encodes to invalid Maude surfaces an error, not :unverified",
-         %{maude_available: true} do
-      # A tuple that no Encoder clause understands raises at encode time;
-      # a malformed trigger that *does* encode produces a Maude-level error.
-      rules = [
-        %{
-          id: "broken",
-          thing_id: "d",
-          # Unknown trigger shape encodes to an unparseable Maude term.
-          trigger: {:prop_eq, "state"},
-          actions: [{:set_prop, "d", "state", "x"}],
-          priority: 1
-        }
-      ]
+    test "a malformed trigger returns a validation error before search" do
+      rules = [%{id: "broken", thing_id: "d", trigger: {:prop_eq, "state"}, actions: []}]
 
-      result =
-        try do
-          IoT.verify_safety(rules, {:thing_state, "d", "state", "x"})
-        rescue
-          e -> {:raised, e}
-        end
-
-      refute result == {:ok, :unverified},
-             "an encoding bug must not masquerade as an inconclusive verification"
+      assert {:error, %{"broken" => ["invalid trigger format"]}} =
+               IoT.verify_safety(rules, {:thing_state, "d", "state", "x"})
     end
 
     test "invalid verification inputs return validation errors" do

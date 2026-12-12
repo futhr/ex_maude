@@ -11,15 +11,13 @@ defmodule ExMaude.AITest do
   @fake_pool :ai_api_test_pool
 
   defp start_fake_pool do
-    start_supervised!(
-      ExMaude.Pool.child_spec(
-        name: @fake_pool,
-        worker_module: ExMaude.Backend.Port,
-        maude_path: @fake_maude,
-        use_pty: false,
-        pool_size: 1,
-        pool_max_overflow: 0
-      )
+    start_maude_pool!(
+      name: @fake_pool,
+      worker_module: ExMaude.Backend.Port,
+      maude_path: @fake_maude,
+      use_pty: false,
+      pool_size: 1,
+      pool_max_overflow: 0
     )
 
     @fake_pool
@@ -57,25 +55,32 @@ defmodule ExMaude.AITest do
     end
   end
 
-  describe "conflict detection validation" do
-    test "detect_conflicts/2 emits telemetry for validation failures" do
-      ref = make_ref()
-      test_pid = self()
-      handler_id = "ai-api-validation-#{System.unique_integer([:positive])}"
+  defp observe_detection(extra_events \\ []) do
+    ref = make_ref()
 
+    events = [
+      [:ex_maude, :ai, :detect_conflicts, :start],
+      [:ex_maude, :ai, :detect_conflicts, :stop]
+      | extra_events
+    ]
+
+    :ok =
       :telemetry.attach_many(
-        handler_id,
-        [
-          [:ex_maude, :ai, :detect_conflicts, :start],
-          [:ex_maude, :ai, :detect_conflicts, :stop]
-        ],
-        fn event, measurements, metadata, _ ->
-          send(test_pid, {ref, event, measurements, metadata})
+        ref,
+        events,
+        fn event, measurements, metadata, {recipient, id} ->
+          send(recipient, {id, event, measurements, metadata})
         end,
-        nil
+        {self(), ref}
       )
 
-      on_exit(fn -> :telemetry.detach(handler_id) end)
+    on_exit(fn -> :telemetry.detach(ref) end)
+    ref
+  end
+
+  describe "conflict detection validation" do
+    test "detect_conflicts/2 emits telemetry for validation failures" do
+      ref = observe_detection()
 
       assert {:error, %{"<index 0>" => ["rule must be a map"]}} = AI.detect_conflicts([:bad])
 
@@ -147,7 +152,11 @@ defmodule ExMaude.AITest do
         }
       ]
 
+      ref = observe_detection()
       assert {:ok, []} = AI.detect_conflicts(rules)
+
+      assert_received {^ref, [:ex_maude, :ai, :detect_conflicts, :stop], %{conflict_count: 0},
+                       %{result: :ok}}
     end
 
     test "an empty jurisdiction policy disables sovereignty checking", %{maude_available: true} do
@@ -162,15 +171,6 @@ defmodule ExMaude.AITest do
 
       assert {:ok, conflicts} = AI.detect_conflicts(rules)
       refute Enum.any?(conflicts, &(&1.type == :sovereignty_violation))
-    end
-
-    test "validates rules and jurisdiction options before encoding" do
-      assert {:error, %{"<index 0>" => ["rule must be a map"]}} = AI.detect_conflicts([:bad])
-
-      rules = [%{id: "r", agent_id: {"a", "b"}, trigger: {:always}, invocations: []}]
-
-      assert {:error, %ExMaude.Error{type: :validation}} =
-               AI.detect_conflicts(rules, jurisdictions: [:mars])
     end
 
     test "detects sovereignty violation when invocation jurisdiction outside allowed",
@@ -279,74 +279,64 @@ defmodule ExMaude.AITest do
   end
 
   describe "telemetry" do
-    @describetag :integration
+    test "reports detection start before the backend receives a command" do
+      pool = start_fake_pool()
+      ref = observe_detection([[:ex_maude, :server, :command_start]])
+      rules = [%{id: "r1", agent_id: {"a", "b"}, trigger: {:always}, invocations: []}]
 
-    test "emits start and stop events", %{maude_available: true} do
-      ref = make_ref()
-      test_pid = self()
+      assert {:error, %ExMaude.Error{type: :parse_error}} = AI.detect_conflicts(rules, pool: pool)
 
-      :telemetry.attach_many(
-        "ai-test-#{inspect(ref)}",
-        [
-          [:ex_maude, :ai, :detect_conflicts, :start],
-          [:ex_maude, :ai, :detect_conflicts, :stop]
-        ],
-        fn event, measurements, metadata, _ ->
-          send(test_pid, {ref, event, measurements, metadata})
-        end,
-        nil
-      )
+      assert_received {^ref, first, measurements, metadata}
+      assert %{rule_count: 1, system_time: _} = measurements
+      assert %{template: :ai_rules} = metadata
+      assert first == [:ex_maude, :ai, :detect_conflicts, :start]
+      assert_received {^ref, [:ex_maude, :server, :command_start], _, _}
+
+      assert_received {^ref, [:ex_maude, :ai, :detect_conflicts, :stop], %{conflict_count: 0},
+                       %{result: :error}}
+    end
+
+    @tag :integration
+    test "counts both rules and both findings in the approval example" do
+      ref = observe_detection()
 
       rules = [
         %{
-          id: "r1",
-          agent_id: {"acme", "ag1"},
-          trigger: {:always},
-          invocations: []
+          id: "approve-then-dose",
+          agent_id: {"acme", "ph-controller"},
+          trigger: {:prop_lt, "ph", {:int, 6}},
+          invocations: [
+            {:require_approval, "dosing_high_delta"},
+            {:invoke_tool, "dose", %{"ml" => 50}, "high_impact", :eu}
+          ],
+          capability_grants: [{:cap, "ph_dosing", "v1"}],
+          authority_required: 2,
+          priority: 1
+        },
+        %{
+          id: "auto-dose",
+          agent_id: {"acme", "ph-controller"},
+          trigger: {:prop_lt, "ph", {:int, 5}},
+          invocations: [{:invoke_tool, "dose", %{"ml" => 100}, "high_impact", :eu}],
+          priority: 1
         }
       ]
 
-      {:ok, _} = AI.detect_conflicts(rules)
+      assert {:ok, conflicts} = AI.detect_conflicts(rules, jurisdictions: [:eu, :ch])
 
-      assert_receive {^ref, [:ex_maude, :ai, :detect_conflicts, :start], _,
-                      %{template: :ai_rules}},
-                     2_000
+      assert Enum.sort(Enum.map(conflicts, & &1.type)) == [
+               :approval_gate_bypass,
+               :tool_call_conflict
+             ]
 
-      assert_receive {^ref, [:ex_maude, :ai, :detect_conflicts, :stop], _, metadata},
-                     5_000
+      assert_received {^ref, [:ex_maude, :ai, :detect_conflicts, :start],
+                       %{rule_count: 2, system_time: _}, %{template: :ai_rules}}
 
-      assert metadata.template == :ai_rules
-      assert metadata.result == :ok
+      assert_received {^ref, [:ex_maude, :ai, :detect_conflicts, :stop],
+                       %{conflict_count: 2, duration: duration},
+                       %{result: :ok, template: :ai_rules}}
 
-      :telemetry.detach("ai-test-#{inspect(ref)}")
-    end
-
-    test "start event measurements include rule_count", %{maude_available: true} do
-      ref = make_ref()
-      test_pid = self()
-
-      :telemetry.attach(
-        "ai-test-count-#{inspect(ref)}",
-        [:ex_maude, :ai, :detect_conflicts, :start],
-        fn event, measurements, _, _ ->
-          send(test_pid, {ref, event, measurements})
-        end,
-        nil
-      )
-
-      rules = [
-        %{id: "r1", agent_id: {"a", "b"}, trigger: {:always}, invocations: []},
-        %{id: "r2", agent_id: {"a", "c"}, trigger: {:always}, invocations: []},
-        %{id: "r3", agent_id: {"a", "d"}, trigger: {:always}, invocations: []}
-      ]
-
-      {:ok, _} = AI.detect_conflicts(rules)
-
-      assert_receive {^ref, [:ex_maude, :ai, :detect_conflicts, :start],
-                      %{rule_count: 3, system_time: _}},
-                     2_000
-
-      :telemetry.detach("ai-test-count-#{inspect(ref)}")
+      assert is_integer(duration) and duration >= 0
     end
   end
 
@@ -372,13 +362,11 @@ defmodule ExMaude.AITest do
     } do
       pool = :ai_named_pool
 
-      start_supervised!(
-        ExMaude.Pool.child_spec(
-          name: pool,
-          maude_path: maude_path,
-          pool_size: 1,
-          pool_max_overflow: 0
-        )
+      start_maude_pool!(
+        name: pool,
+        maude_path: maude_path,
+        pool_size: 1,
+        pool_max_overflow: 0
       )
 
       rules = [
@@ -504,34 +492,6 @@ defmodule ExMaude.AITest do
 
       {:ok, conflicts} = AI.detect_single_rule_conflicts(rules, jurisdictions: [:eu])
       assert Enum.any?(conflicts, &(&1.type == :sovereignty_violation))
-    end
-  end
-
-  describe "telemetry (unit-level, no Maude required)" do
-    test "start event fires before any backend call" do
-      ref = make_ref()
-      test_pid = self()
-
-      :telemetry.attach(
-        "ai-unit-start-#{inspect(ref)}",
-        [:ex_maude, :ai, :detect_conflicts, :start],
-        fn event, measurements, metadata, _ ->
-          send(test_pid, {ref, event, measurements, metadata})
-        end,
-        nil
-      )
-
-      # Issue a call. We don't care whether it succeeds — only that the
-      # :start event arrives before any potential failure.
-      AI.detect_conflicts([
-        %{id: "r1", agent_id: {"a", "b"}, trigger: {:always}, invocations: []}
-      ])
-
-      assert_receive {^ref, [:ex_maude, :ai, :detect_conflicts, :start],
-                      %{rule_count: 1, system_time: _}, %{template: :ai_rules}},
-                     2_000
-
-      :telemetry.detach("ai-unit-start-#{inspect(ref)}")
     end
   end
 
