@@ -26,8 +26,7 @@ defmodule ExMaude.ParserTest do
     test "parses multiline result" do
       output = "result Nat: 42
 some extra output"
-      assert {:ok, result, "Nat"} = Parser.parse_result(output)
-      assert String.contains?(result, "42")
+      assert {:ok, "42\nsome extra output", "Nat"} = Parser.parse_result(output)
     end
 
     test "parses kind-level result from a partial function" do
@@ -492,18 +491,12 @@ fmod NAT"
     end
 
     test "parses term with hyphen-like characters" do
-      result = Parser.parse_term("value")
-      assert {:const, "value"} = result
+      assert {:const, "some-value"} = Parser.parse_term("some-value")
     end
 
     test "handles whitespace around operators" do
       result = Parser.parse_term("a   and   b")
       assert {:app, "and", [{:const, "a"}, {:const, "b"}]} = result
-    end
-
-    test "parses modulo operator" do
-      result = Parser.parse_term("10 / 3")
-      assert {:app, "/", [{:const, "10"}, {:const, "3"}]} = result
     end
   end
 
@@ -530,8 +523,7 @@ fmod NAT"
 
     test "parses result with generic type" do
       output = "result [Sort]: value"
-      result = Parser.parse_result(output)
-      assert match?({:ok, _, _}, result) or match?({:error, :no_result}, result)
+      assert {:ok, "value", "[Sort]"} = Parser.parse_result(output)
     end
   end
 
@@ -545,18 +537,18 @@ fmod NAT"
       mod CONFIGURATION is
       """
 
-      modules = Parser.parse_module_list(output)
-      assert length(modules) >= 4
-      names = Enum.map(modules, & &1.name)
-      assert "BOOL" in names
-      assert "NAT" in names
+      assert Parser.parse_module_list(output) == [
+               %{type: :fmod, name: "BOOL"},
+               %{type: :fmod, name: "NAT"},
+               %{type: :fmod, name: "INT"},
+               %{type: :fmod, name: "RAT"},
+               %{type: :mod, name: "CONFIGURATION"}
+             ]
     end
 
     test "handles module with parameterized name" do
       output = "fmod LIST{X} is"
-      # The regex may or may not match parameterized module names
-      modules = Parser.parse_module_list(output)
-      assert is_list(modules)
+      assert [%{type: :fmod, name: "LIST{X}"}] = Parser.parse_module_list(output)
     end
   end
 
@@ -579,7 +571,7 @@ fmod NAT"
     test "handles error with line numbers" do
       output = "Error: (line 5) unexpected token"
       assert {:error, [{:error, msg}]} = Parser.parse_errors(output)
-      assert String.contains?(msg, "line 5") or String.contains?(msg, "unexpected")
+      assert msg == "(line 5) unexpected token"
     end
   end
 
@@ -625,10 +617,36 @@ fmod NAT"
 
   test "diagnostic words in result values are ordinary data" do
     for value <- ["Error: harmless", "Warning: harmless", "syntax error", "no module FOO"] do
-      assert {:ok, _} = Parser.parse_backend_response("result String: #{inspect(value)}")
+      quoted = inspect(value)
+      assert {:ok, ^quoted} = Parser.parse_backend_response("result String: #{quoted}")
     end
+  end
 
-    assert {:error, %ExMaude.Error{}} = Parser.parse_backend_response("Warning: bad input")
+  test "recognizes diagnostics at the beginning of a line" do
+    for message <- [
+          "Error: invalid syntax",
+          "Warning: bad input",
+          "Advisory: deprecated feature",
+          "No parse for term: xyz",
+          "no module FOO",
+          "module BAR not found",
+          "Syntax error at position 10"
+        ] do
+      assert {:error, %ExMaude.Error{}} = Parser.parse_backend_response("input\n" <> message)
+    end
+  end
+
+  test "backend responses preserve complete values and unrelated output" do
+    for {output, expected} <- [
+          {"result List Nat: 1 2 3", "1 2 3"},
+          {"result Time: 12:30:45", "12:30:45"},
+          {"result List: a\nb\nc", "a\nb\nc"},
+          {"result Term: f(g(h(x, y, z)))", "f(g(h(x, y, z)))"},
+          {"rewrites: 3\nresult Nat: 42", "42"},
+          {"rewrites: 3", "rewrites: 3"}
+        ] do
+      assert {:ok, ^expected} = Parser.parse_backend_response(output)
+    end
   end
 
   test "valid sort identifiers are not restricted to word characters" do

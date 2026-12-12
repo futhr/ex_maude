@@ -354,14 +354,9 @@ defmodule ExMaude.ErrorTest do
   end
 
   describe "Exception behaviour" do
-    test "error is an exception" do
-      error = Error.new(:test, "test message")
-      assert is_exception(error)
-    end
-
-    test "can be raised" do
-      assert_raise Error, fn ->
-        raise Error.new(:test, "test error")
+    test "raising an error preserves the type and message" do
+      assert_raise Error, "[parse_error] bad syntax", fn ->
+        raise Error.new(:parse_error, "bad syntax")
       end
     end
 

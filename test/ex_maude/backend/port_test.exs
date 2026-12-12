@@ -1,219 +1,91 @@
 defmodule ExMaude.Backend.PortTest do
   @moduledoc false
 
-  use ExMaude.MaudeCase
+  use ExUnit.Case, async: false
 
   alias ExMaude.Backend.Port
+  alias ExMaude.Error
 
-  describe "module structure" do
-    test "implements Backend behaviour" do
-      behaviours = Port.__info__(:attributes)[:behaviour] || []
-      assert ExMaude.Backend in behaviours
-    end
-
-    test "is a GenServer" do
-      assert function_exported?(Port, :init, 1)
-      assert function_exported?(Port, :handle_call, 3)
-      assert function_exported?(Port, :handle_info, 2)
-      assert function_exported?(Port, :terminate, 2)
-    end
-
-    test "has correct struct fields" do
-      state = %Port{}
-      assert Map.has_key?(state, :port)
-      assert Map.has_key?(state, :buffer)
-      assert Map.has_key?(state, :pending)
-      assert Map.has_key?(state, :maude_path)
-      assert Map.has_key?(state, :os_pid)
-    end
+  @tag :tmp_dir
+  test "startup fails when the configured executable does not exist", %{tmp_dir: dir} do
+    Process.flag(:trap_exit, true)
+    path = Path.join(dir, "no-maude-here")
+    assert {:error, {%RuntimeError{message: message}, _}} = Port.start_link(maude_path: path)
+    assert message =~ path
   end
 
-  describe "start_link/1" do
-    test "fails with non-existent maude path" do
-      Process.flag(:trap_exit, true)
+  test "a stopped server cannot accept commands" do
+    {pid, ref} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
 
-      result = Port.start_link(maude_path: "/nonexistent/maude/binary")
-
-      case result do
-        {:error, _} ->
-          assert true
-
-        {:ok, pid} ->
-          assert_receive {:EXIT, ^pid, _reason}, 1000
-      end
-    end
+    refute Port.alive?(pid)
+    assert {:noproc, _} = catch_exit(Port.execute(pid, "test", timeout: 100))
   end
 
-  describe "execute/3" do
-    test "accepts timeout option" do
-      assert function_exported?(Port, :execute, 3)
-    end
+  describe "Maude session" do
+    @describetag :integration
 
-    test "exits when server is not alive" do
-      fake_pid = spawn(fn -> :ok end)
-      Process.sleep(10)
-
-      assert catch_exit(Port.execute(fake_pid, "test", timeout: 100))
-    end
-  end
-
-  describe "load_file/2" do
-    test "function exists with correct arity" do
-      assert function_exported?(Port, :load_file, 2)
-    end
-  end
-
-  describe "stop/1" do
-    test "function exists with correct arity" do
-      assert function_exported?(Port, :stop, 1)
-    end
-  end
-
-  describe "integration tests" do
-    @tag :integration
-    test "starts and stops", %{maude_available: true} do
-      {:ok, pid} = Port.start_link([])
-      assert Process.alive?(pid)
+    test "stop ends a live interpreter session" do
+      pid = start_supervised!({Port, []}, restart: :temporary)
       assert Port.alive?(pid)
-
-      Port.stop(pid)
-      Process.sleep(100)
+      assert :ok = Port.stop(pid)
       refute Process.alive?(pid)
+      refute Port.alive?(pid)
     end
 
-    @tag :integration
-    test "executes reduce command", %{maude_available: true} do
-      {:ok, pid} = Port.start_link([])
-
-      {:ok, result} = Port.execute(pid, "reduce in NAT : 1 + 2 .")
-      assert result == "3"
-
-      Port.stop(pid)
+    test "keeps successive results separate across modules" do
+      pid = start_supervised!({Port, []})
+      assert {:ok, "10"} = Port.execute(pid, "reduce in NAT : 10 .")
+      assert {:ok, "20"} = Port.execute(pid, "reduce in NAT : 20 .")
+      assert {:ok, "false"} = Port.execute(pid, "reduce in BOOL : true and false .")
     end
 
-    @tag :integration
-    test "executes multiple commands sequentially", %{maude_available: true} do
-      {:ok, pid} = Port.start_link([])
-
-      {:ok, r1} = Port.execute(pid, "reduce in NAT : 10 .")
-      {:ok, r2} = Port.execute(pid, "reduce in NAT : 20 .")
-      {:ok, r3} = Port.execute(pid, "reduce in BOOL : true and false .")
-
-      assert r1 == "10"
-      assert r2 == "20"
-      assert r3 == "false"
-
-      Port.stop(pid)
-    end
-
-    @tag :integration
-    test "reports alive? correctly", %{maude_available: true} do
-      {:ok, pid} = Port.start_link([])
-
-      assert Port.alive?(pid) == true
-
-      Port.stop(pid)
-      Process.sleep(100)
-
-      assert Port.alive?(pid) == false
-    end
-
-    @tag :integration
-    test "handles syntax errors gracefully", %{maude_available: true} do
-      {:ok, pid} = Port.start_link([])
-
-      result = Port.execute(pid, "reduce in NAT : invalid$$syntax .")
-      assert match?({:error, _}, result)
-
-      Port.stop(pid)
-    end
-
-    @tag :integration
-    test "handles load_file for non-existent file", %{maude_available: true} do
-      {:ok, pid} = Port.start_link([])
-
-      result = Port.load_file(pid, "/nonexistent/file.maude")
-      assert match?({:error, _}, result)
-
-      Port.stop(pid)
-    end
-
-    @tag :integration
     @tag :tmp_dir
-    test "loads a file whose path contains spaces", %{maude_available: true, tmp_dir: tmp_dir} do
-      path = Path.join(tmp_dir, "module with spaces.maude")
-      File.write!(path, "fmod PORT-SPACED-PATH is sort Foo . endfm")
-      {:ok, pid} = Port.start_link([])
+    test "recovers from a syntax error and a missing file", %{tmp_dir: dir} do
+      pid = start_supervised!({Port, []})
+      assert {:error, %Error{}} = Port.execute(pid, "reduce in NAT : invalid$$syntax .")
+      assert {:error, %Error{}} = Port.load_file(pid, Path.join(dir, "missing.maude"))
+      assert {:ok, "3"} = Port.execute(pid, "reduce in NAT : 1 + 2 .")
+    end
+
+    @tag :tmp_dir
+    test "loads a usable module from a path with spaces", %{tmp_dir: dir} do
+      path = Path.join(dir, "module with spaces.maude")
+      File.write!(path, "fmod SPACED is protecting NAT . op n : -> Nat . eq n = 7 . endfm")
+      pid = start_supervised!({Port, []})
 
       assert :ok = Port.load_file(pid, path)
-
-      Port.stop(pid)
-    end
-  end
-
-  describe "alive?/1 edge cases" do
-    test "returns false for dead process" do
-      pid = spawn(fn -> :ok end)
-      Process.sleep(50)
-      refute Port.alive?(pid)
+      assert {:ok, "7"} = Port.execute(pid, "reduce in SPACED : n .")
     end
 
-    test "returns false for non-existent pid" do
-      pid = spawn(fn -> :ok end)
-      Process.exit(pid, :kill)
-      Process.sleep(10)
-      refute Port.alive?(pid)
-    end
-  end
+    test "reports startup and command completion for the same worker" do
+      handler = make_ref()
+      start = [:ex_maude, :server, :start]
+      complete = [:ex_maude, :server, :command_complete]
 
-  describe "telemetry events" do
-    @tag :integration
-    test "emits start event", %{maude_available: true} do
-      test_pid = self()
+      :ok =
+        :telemetry.attach_many(
+          handler,
+          [start, complete],
+          fn event, measurements, metadata, recipient ->
+            send(recipient, {event, measurements, metadata})
+          end,
+          self()
+        )
 
-      :telemetry.attach(
-        "test-port-start",
-        [:ex_maude, :server, :start],
-        fn event, measurements, metadata, _ ->
-          send(test_pid, {:telemetry, event, measurements, metadata})
-        end,
-        nil
-      )
+      on_exit(fn -> :telemetry.detach(handler) end)
 
-      {:ok, pid} = Port.start_link([])
+      pid = start_supervised!({Port, []})
+      assert_received {^start, _, %{pid: ^pid, backend: :port}}
+      assert {:ok, "2"} = Port.execute(pid, "reduce in NAT : 1 + 1 .")
 
-      assert_receive {:telemetry, [:ex_maude, :server, :start], _, %{backend: :port}}, 5000
+      # The worker replies before emitting the completion event.
+      assert_receive {^complete, %{response_size: bytes, system_time: timestamp},
+                      %{pid: ^pid, backend: :port, result: :ok}},
+                     1_000
 
-      Port.stop(pid)
-      :telemetry.detach("test-port-start")
-    end
-
-    @tag :integration
-    test "emits command_complete event", %{maude_available: true} do
-      test_pid = self()
-
-      :telemetry.attach(
-        "test-port-command",
-        [:ex_maude, :server, :command_complete],
-        fn event, measurements, metadata, _ ->
-          send(test_pid, {:telemetry, event, measurements, metadata})
-        end,
-        nil
-      )
-
-      {:ok, pid} = Port.start_link([])
-      Port.execute(pid, "reduce in NAT : 1 + 1 .")
-
-      assert_receive {:telemetry, [:ex_maude, :server, :command_complete],
-                      %{response_size: response_size, system_time: system_time},
-                      %{backend: :port, result: :ok}},
-                     5000
-
-      assert is_integer(response_size)
-      assert is_integer(system_time)
-
-      Port.stop(pid)
-      :telemetry.detach("test-port-command")
+      assert is_integer(bytes) and bytes > 0
+      assert is_integer(timestamp)
     end
   end
 end

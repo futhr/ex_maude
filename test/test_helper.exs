@@ -7,10 +7,10 @@
 # Run `mix test --include network` to run network-dependent tests.
 #
 # C-Node tests require the maude_bridge binary and distributed node.
-# Run `mix test --include cnode --include integration` to run C-Node tests.
+# Run `mix test.cnode` to start distribution and run the C-Node tests.
 #
 # NIF tests require the Rustler NIF to be compiled.
-# Run `mix test --include nif --include integration` to run NIF tests.
+# Run `mix test.nif` to run NIF tests.
 
 # Benchmark regressions spawn a dev Mix process; mix check runs them separately.
 
