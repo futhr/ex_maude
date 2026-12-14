@@ -5,6 +5,19 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.5.2](https://github.com/futhr/ex_maude/compare/v0.5.1...v0.5.2) (2026-12-14)
+
+
+
+
+### Bug Fixes:
+
+* deps: require Mint 1.12 for installer downloads by futhr
+
+### Performance Improvements:
+
+* preloads: check one file identity per worker on cached loads by futhr
+
 ## [v0.5.1](https://github.com/futhr/ex_maude/compare/v0.5.0...v0.5.1) (2026-10-23)
 
 
