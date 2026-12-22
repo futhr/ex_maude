@@ -108,6 +108,41 @@ defmodule ExMaude.Backend.PortLifecycleTest do
     end
   end
 
+  describe "retirement" do
+    test "a failed caller returns only after its worker is gone" do
+      for {command, opts, type} <- [
+            {"hang", [], :timeout},
+            {"oversized", [max_response_bytes: 64], :response_too_large},
+            {"die", [], :maude_crash}
+          ] do
+        pid = start_fake_worker(opts)
+
+        # A crash is logged.
+        capture_log(fn ->
+          assert {:error, %Error{type: ^type}} = Port.execute(pid, command, timeout: 100)
+          # No waiting: capacity must not be restored while the worker lingers.
+          refute Process.alive?(pid)
+        end)
+      end
+    end
+
+    test "a result that arrives too late is reported as a timeout" do
+      pid = start_fake_worker()
+      ref = Process.monitor(pid)
+      task = Task.async(fn -> Port.execute(pid, "delay 0.050 late", timeout: 2_000) end)
+      wait_until_pending(pid)
+
+      # The worker sleeps through the response, the expiry and the grace.
+      :ok = :sys.suspend(pid)
+      :sys.replace_state(pid, &expire_pending/1, 1)
+      Process.sleep(100)
+      :ok = :sys.resume(pid)
+
+      assert {:error, %Error{type: :timeout}} = Task.await(task)
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :late_completion}}, 1_000
+    end
+  end
+
   describe "caller loss" do
     test "a worker retires when its caller dies during a command" do
       pid = start_fake_worker()
@@ -318,6 +353,19 @@ defmodule ExMaude.Backend.PortLifecycleTest do
       # `kill -0` probes for existence: non-zero exit means the pid is gone.
       wait_until_dead(os_pid, 50)
     end
+  end
+
+  defp wait_until_pending(pid, attempts \\ 200) do
+    cond do
+      :sys.get_state(pid).pending -> :ok
+      attempts == 0 -> flunk("command never became pending")
+      true -> Process.sleep(5) && wait_until_pending(pid, attempts - 1)
+    end
+  end
+
+  defp expire_pending(state) do
+    request = %{state.pending.request | expires_at: System.monotonic_time(:millisecond) - 600}
+    %{state | pending: %{state.pending | request: request}}
   end
 
   defp start_wedged_worker do

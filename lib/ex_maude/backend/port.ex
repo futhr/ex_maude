@@ -294,14 +294,14 @@ defmodule ExMaude.Backend.Port do
     emit_telemetry(:crash, %{exit_status: status})
 
     if state.pending do
-      GenServer.reply(state.pending.from, {:error, Error.crash(status)})
+      GenServer.reply(state.pending.from, Dispatch.retiring({:error, Error.crash(status)}))
     end
 
     {:stop, {:maude_exit, status}, %{state | pending: nil}}
   end
 
   def handle_info({:command_timeout, ref}, %{pending: %{ref: ref} = pending} = state) do
-    GenServer.reply(pending.from, {:error, Error.timeout(pending.timeout)})
+    GenServer.reply(pending.from, Dispatch.retiring({:error, Error.timeout(pending.timeout)}))
 
     emit_telemetry(:timeout, %{
       buffer_size: state.buffer_size,
@@ -384,6 +384,7 @@ defmodule ExMaude.Backend.Port do
         {:noreply, reset_response(%{state | pending: nil})}
 
       {:error, outcome} ->
+        reply_to_pending(pending, Dispatch.unseen(pending.request))
         Dispatch.completed(:port, outcome, measurements)
         {:stop, {:shutdown, outcome}, reset_response(%{state | pending: nil})}
     end
@@ -637,7 +638,7 @@ defmodule ExMaude.Backend.Port do
 
   defp response_too_large(state) do
     error = Error.response_too_large(state.max_response_bytes)
-    reply_to_pending(state.pending, {:error, error})
+    reply_to_pending(state.pending, Dispatch.retiring({:error, error}))
 
     emit_telemetry(:command_complete, %{
       success: false,

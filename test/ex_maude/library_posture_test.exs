@@ -9,7 +9,7 @@ defmodule ExMaude.LibraryPostureTest do
   end
 
   test "callers receive a configurable pool child spec" do
-    %{id: id, start: {:poolboy, :start_link, [pool_config, worker_opts]}} =
+    %{id: id, start: {ExMaude.Pool.Owner, :start_link, [pool_config, worker_opts]}} =
       ExMaude.Pool.child_spec(name: :formal_verification, pool_size: 2)
 
     assert id == :formal_verification

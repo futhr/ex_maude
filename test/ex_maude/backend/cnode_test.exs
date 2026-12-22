@@ -109,7 +109,7 @@ defmodule ExMaude.Backend.CNodeTest do
     test "connected execute stops on bridge send failure" do
       state = %CNode{connected: true, cnode_name: :missing_cnode}
 
-      assert {:stop, {:shutdown, {:bridge_failure, type}}, {:error, error}, ^state} =
+      assert {:stop, {:shutdown, {:bridge_failure, type}}, {:retiring, {:error, error}}, ^state} =
                CNode.handle_call(
                  {:execute, "reduce in NAT : 1 .", request(50)},
                  {self(), make_ref()},

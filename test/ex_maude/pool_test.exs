@@ -17,7 +17,7 @@ defmodule ExMaude.PoolTest do
       end
 
       spec = Pool.child_spec()
-      assert %{id: :ex_maude_pool, start: {:poolboy, :start_link, [config, _]}} = spec
+      assert %{id: :ex_maude_pool, start: {ExMaude.Pool.Owner, :start_link, [config, _]}} = spec
       assert Supervisor.child_spec(spec, []) == spec
       assert config[:size] == 4
       assert config[:max_overflow] == 2
@@ -43,7 +43,7 @@ defmodule ExMaude.PoolTest do
     end
 
     test "accepts a caller-owned pool name" do
-      %{id: id, start: {:poolboy, :start_link, [pool_config, _]}} =
+      %{id: id, start: {ExMaude.Pool.Owner, :start_link, [pool_config, _]}} =
         Pool.child_spec(name: :secondary_maude_pool)
 
       assert id == :secondary_maude_pool
@@ -56,7 +56,7 @@ defmodule ExMaude.PoolTest do
 
     test "passes worker options through" do
       spec = Pool.child_spec(pool_size: 2, maude_path: "/custom/path")
-      assert %{start: {:poolboy, :start_link, [_, worker_opts]}} = spec
+      assert %{start: {ExMaude.Pool.Owner, :start_link, [_, worker_opts]}} = spec
       assert worker_opts[:maude_path] == "/custom/path"
     end
   end
@@ -205,6 +205,68 @@ defmodule ExMaude.PoolTest do
       assert %{available: 1, in_use: 0} = Pool.status(pool: pool)
       assert :ok = Pool.transaction(fn _ -> :ok end, pool: pool)
     end
+  end
+
+  describe "shutdown" do
+    defp workers(pool) do
+      for {_, pid, _, _} <- GenServer.call(pool, :get_all_workers), is_pid(pid), do: pid
+    end
+
+    test "stopping the pool returns only after its workers are gone" do
+      pool = :stopping_pool
+      start_pool(pool, 1)
+      # Both stay checked out, which keeps them linked to the pool.
+      all = [Pool.checkout(pool: pool), Pool.checkout(pool: pool)]
+      assert Enum.sort(all) == Enum.sort(workers(pool))
+      server = Process.whereis(pool)
+
+      :ok = stop_supervised(pool)
+
+      # No waiting: the supervisor above moves on only after this.
+      refute Enum.any?([server | all], &Process.alive?/1)
+    end
+
+    test "a pool that dies is restarted with its owner" do
+      pool = :restarting_pool
+      owner = start_pool(pool, 0)
+      server = Process.whereis(pool)
+      assert owner != server
+      ref = Process.monitor(owner)
+
+      Process.exit(server, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^owner, :killed}, 1_000
+
+      replacement =
+        Enum.find_value(1..200, fn _ ->
+          pid = Process.whereis(pool)
+          if pid && pid != server, do: pid, else: Process.sleep(10) && nil
+        end)
+
+      assert is_pid(replacement)
+      assert :ok = Pool.transaction(fn _ -> :ok end, pool: pool)
+    end
+  end
+
+  test "a worker that died during a transaction is replaced, not checked in" do
+    pool = :dead_worker_pool
+    start_pool(pool, 0)
+
+    dead =
+      Pool.transaction(
+        fn worker ->
+          ref = Process.monitor(worker)
+          Process.exit(worker, :kill)
+          receive do: ({:DOWN, ^ref, _, _, _} -> worker)
+        end,
+        pool: pool
+      )
+
+    for _ <- 1..20 do
+      assert {live, true} = Pool.transaction(&{&1, Process.alive?(&1)}, pool: pool)
+      assert live != dead
+    end
+
+    assert %{available: 1, in_use: 0, overflow: 0} = Pool.status(pool: pool)
   end
 
   describe "integration tests" do

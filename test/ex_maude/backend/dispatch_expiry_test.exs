@@ -12,7 +12,6 @@ defmodule ExMaude.Backend.DispatchExpiryTest do
   alias ExMaude.Error
 
   @fake_maude Path.expand("../../support/fake_maude.sh", __DIR__)
-  @support Path.expand("../../support", __DIR__)
 
   @moduletag :tmp_dir
   @moduletag timeout: 60_000
@@ -94,23 +93,7 @@ defmodule ExMaude.Backend.DispatchExpiryTest do
   end
 
   defp probe(script, args, env) do
-    paths = Enum.flat_map(:code.get_path(), &["-pa", to_string(&1)])
-
-    # The perl alarm is a watchdog outside the VM under test.
-    args =
-      Enum.concat([
-        ["-e", "alarm 45; exec @ARGV or die", System.find_executable("elixir")],
-        ["--erl", "+SDio 1"],
-        paths,
-        [Path.join(@support, script)],
-        args
-      ])
-
-    {output, status} =
-      System.cmd(System.find_executable("perl"), args, stderr_to_stdout: true, env: env)
-
-    assert status == 0, output
-    assert [_, encoded] = Regex.run(~r/^PROBE (\S+)$/m, output), output
-    :erlang.binary_to_term(Base.decode64!(encoded))
+    assert {:ok, result} = ExMaude.DisposableVM.run(script, args, env: env)
+    result
   end
 end

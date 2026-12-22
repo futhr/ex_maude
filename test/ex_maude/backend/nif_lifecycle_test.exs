@@ -178,6 +178,36 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
       assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 3_000
     end
 
+    test "a caller's death ends its native call and child long before the timeout" do
+      pid = start_fake_worker()
+      os_pid = os_pid(pid)
+      ref = Process.monitor(pid)
+      {caller, caller_ref} = spawn_monitor(fn -> NIF.execute(pid, "hang", timeout: 60_000) end)
+      Process.sleep(100)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_ref, _, _, :killed}
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 2_000
+      assert_process_gone(os_pid)
+      assert_no_pending_cleanup()
+    end
+
+    test "the native call writes nothing for a caller that is already gone" do
+      handle = NIF.Native.start(@fake_maude)
+      {gone, ref} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^ref, _, _, _}
+      deadline = System.monotonic_time(:millisecond) + 1_000
+
+      assert {:error, :abandoned} =
+               NIF.Native.execute_before(handle, gone, "never", {1_000, deadline, 1_024})
+
+      # The session is untouched and still usable.
+      assert {_, output} =
+               NIF.Native.execute_before(handle, self(), "next", {1_000, deadline, 1_024})
+
+      assert output =~ "echo:next"
+      assert :ok = NIF.Native.stop(handle)
+    end
+
     test "a command queued by a dead caller is dropped without retiring the worker" do
       pid = start_fake_worker()
       :ok = :sys.suspend(pid)
@@ -217,12 +247,13 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
     test "negative and distant deadlines use the VM clock domain" do
       handle = NIF.Native.start(@fake_maude)
       now = System.monotonic_time(:millisecond)
-      assert {entered, output} = NIF.Native.execute_before(handle, "a", 1_000, now + 1_000, 1_024)
+      execute = &NIF.Native.execute_before(handle, self(), &1, {1_000, &2, 1_024})
+      assert {entered, output} = execute.("a", now + 1_000)
       assert output =~ "echo:a"
       assert_in_delta System.convert_time_unit(entered, :nanosecond, :millisecond), now, 1_000
 
-      assert {_, _} = NIF.Native.execute_before(handle, "b", 1_000, 9_000_000_000_000_000, 1_024)
-      assert {:error, :expired} = NIF.Native.execute_before(handle, "c", 1_000, now - 1, 1_024)
+      assert {_, _} = execute.("b", 9_000_000_000_000_000)
+      assert {:error, :expired} = execute.("c", now - 1)
       assert :ok = NIF.Native.stop(handle)
     end
   end

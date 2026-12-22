@@ -40,8 +40,7 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
 
   describe "abandoned commands" do
     test "a command that expired before the worker saw it leaves the session unchanged" do
-      {:ok, pid} = CNode.start_link([])
-      on_exit(fn -> if Process.alive?(pid), do: CNode.stop(pid) end)
+      pid = start_supervised!({CNode, []}, restart: :temporary)
 
       :ok = :sys.suspend(pid)
 
@@ -222,6 +221,53 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
       assert_receive {:DOWN, ^ref, :process, ^pid,
                       {:shutdown, {:bridge_failure, :response_too_large}}},
                      2_000
+    end
+  end
+
+  describe "bridge ownership" do
+    defp bridge(worker), do: Integer.to_string(:sys.get_state(worker).os_pid)
+
+    defp assert_exits(os_pid, attempts \\ 300) do
+      case System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true) do
+        {_, 0} when attempts > 0 -> Process.sleep(10) && assert_exits(os_pid, attempts - 1)
+        {_, 0} -> flunk("bridge #{os_pid} is still running")
+        _ -> :ok
+      end
+    end
+
+    test "a killed worker takes its bridge with it" do
+      {:ok, pid} = GenServer.start(CNode, maude_path: @fake_maude)
+      os_pid = bridge(pid)
+      Process.exit(pid, :kill)
+      assert_exits(os_pid)
+    end
+
+    test "a supervisor shutdown stops the bridge" do
+      {:ok, supervisor} =
+        Supervisor.start_link([{CNode, maude_path: @fake_maude}], strategy: :one_for_one)
+
+      [{_, pid, _, _}] = Supervisor.which_children(supervisor)
+      os_pid = bridge(pid)
+      :ok = Supervisor.stop(supervisor)
+      assert_exits(os_pid, 0)
+    end
+
+    test "a worker retires when its caller dies, long before the command timeout" do
+      pid = start_supervised!({CNode, maude_path: @fake_maude}, restart: :temporary)
+      os_pid = bridge(pid)
+      ref = Process.monitor(pid)
+      {caller, caller_ref} = spawn_monitor(fn -> CNode.execute(pid, "hang", timeout: 60_000) end)
+      Process.sleep(200)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_ref, _, _, :killed}
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 5_000
+      assert_exits(os_pid, 0)
+    end
+
+    test "a failed caller returns only after its worker is gone" do
+      pid = start_supervised!({CNode, maude_path: @fake_maude}, restart: :temporary)
+      assert {:error, %ExMaude.Error{type: :timeout}} = CNode.execute(pid, "hang", timeout: 100)
+      refute Process.alive?(pid)
     end
   end
 

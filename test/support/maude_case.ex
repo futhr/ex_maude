@@ -25,21 +25,21 @@ defmodule ExMaude.MaudeCase do
     end
   end
 
-  @doc "Starts a supervised pool and waits for its initial workers during teardown."
+  @doc "Starts a supervised pool and checks during teardown that its initial workers stopped."
   @spec start_maude_pool!(keyword()) :: pid()
   def start_maude_pool!(opts) do
-    pool = start_supervised!(ExMaude.Pool.child_spec(opts))
-    workers = GenServer.call(pool, :get_all_workers)
+    spec = ExMaude.Pool.child_spec(opts)
+    owner = start_supervised!(spec)
+    workers = GenServer.call(spec.id, :get_all_workers)
 
-    # Poolboy signals its worker supervisor and exits before Port cleanup finishes.
+    # Stopping the pool waits for its workers, so none can be left by now.
     on_exit(fn ->
       for {_, pid, _, _} when is_pid(pid) <- workers do
-        ref = Process.monitor(pid)
-        assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
+        refute Process.alive?(pid)
       end
     end)
 
-    pool
+    owner
   end
 
   @doc """

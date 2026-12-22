@@ -9,12 +9,33 @@ defmodule ExMaude.Dispatch do
   # lost their caller before anything reached Maude. Such a refusal leaves the
   # session clean. Once a command may have been written, an unusable outcome
   # retires the worker instead.
+  #
+  # A retiring worker wraps its last reply with `retiring/1`. The caller then
+  # waits for the worker to exit before returning, so capacity is restored only
+  # after retirement and the pool cannot hand the same worker out again.
 
   alias ExMaude.{Error, Telemetry}
   alias ExMaude.Verification.Budget
 
   # How long a caller waits past the expiry for the worker's own timeout reply.
   @reply_grace_ms 1_000
+  # A worker accepts a result only this long past the expiry. Keeping it well
+  # inside the caller's wait stops a reply from crossing the caller's timeout.
+  @accept_grace_ms 500
+  # Upper bound on waiting for a retiring worker to exit.
+  @retire_wait_ms 5_000
+
+  # `{:shutdown, reason}` exits with which a worker retires on its own. It
+  # replies to the caller of an admitted command before stopping, so a caller
+  # that sees one of these as an exit knows its own command was never admitted.
+  # A kill or a crash proves nothing and is absent on purpose.
+  @retirements [
+    :command_timeout,
+    :response_too_large,
+    :caller_lost,
+    :late_completion,
+    :health_check_failed
+  ]
 
   @type request :: %{
           timeout: non_neg_integer(),
@@ -43,11 +64,61 @@ defmodule ExMaude.Dispatch do
           {:error, Error.timeout(timeout)}
 
         :exit, {{:shutdown, reason}, _} ->
-          # The worker stopped mid-call (e.g. it was checked out again in the
-          # narrow window between a failure reply and the pool reaping it).
+          # The worker stopped before answering this call.
           {:error, Error.pool_error({:worker_stopped, reason})}
+      else
+        {:retiring, reply} ->
+          await_exit(server)
+          reply
+
+        reply ->
+          reply
       end
     end
+  end
+
+  @doc false
+  # Marks the reply of a worker that stops right after sending it.
+  @spec retiring(reply) :: {:retiring, reply} when reply: term()
+  def retiring(reply), do: {:retiring, reply}
+
+  @doc false
+  # The reply for a result that came too late or lost its caller.
+  @spec unseen(request()) :: {:retiring, {:error, Error.t()}}
+  def unseen(request), do: retiring({:error, Error.timeout(request.timeout)})
+
+  @doc false
+  # Whether a pool error proves that the worker never admitted the command, in
+  # which case running it on another worker cannot repeat a side effect.
+  @spec never_admitted?(term()) :: boolean()
+  def never_admitted?({:worker_stopped, reason}), do: retirement?({:shutdown, reason})
+  def never_admitted?({reason, {GenServer, :call, _}}), do: retirement?(reason)
+  def never_admitted?(_), do: false
+
+  # The call was never delivered.
+  defp retirement?(:noproc), do: true
+  # The interpreter or bridge exited; a worker reports that between commands.
+  defp retirement?(:nodedown), do: true
+  defp retirement?({kind, _}) when kind in [:maude_exit, :cnode_exit], do: true
+
+  defp retirement?({:shutdown, {kind, _}}) when kind in [:native_failure, :bridge_failure],
+    do: true
+
+  defp retirement?({:shutdown, reason}), do: reason in @retirements
+  defp retirement?(_), do: false
+
+  defp await_exit(server) do
+    with pid when is_pid(pid) <- GenServer.whereis(server) do
+      ref = Process.monitor(pid)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, _} -> :ok
+      after
+        @retire_wait_ms -> Process.demonitor(ref, [:flush])
+      end
+    end
+
+    :ok
   end
 
   @doc false
@@ -106,7 +177,7 @@ defmodule ExMaude.Dispatch do
       node(caller) == node() and not Process.alive?(caller) ->
         {:error, :caller_lost}
 
-      System.monotonic_time(:millisecond) >= request.expires_at + @reply_grace_ms ->
+      System.monotonic_time(:millisecond) >= request.expires_at + @accept_grace_ms ->
         {:error, :late_completion}
 
       true ->

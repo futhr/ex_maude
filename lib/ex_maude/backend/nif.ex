@@ -155,9 +155,14 @@ defmodule ExMaude.Backend.NIF do
     def start_before(_, _, _), do: :erlang.nif_error(:nif_not_loaded)
 
     @doc false
-    @spec execute_before(reference(), String.t(), non_neg_integer(), integer(), pos_integer()) ::
-            {integer(), binary()} | {:error, term()}
-    def execute_before(_, _, _, _, _), do: :erlang.nif_error(:nif_not_loaded)
+    # The limits are `{timeout_ms, deadline_ms, max_response_bytes}`.
+    @spec execute_before(
+            reference(),
+            pid(),
+            String.t(),
+            {non_neg_integer(), integer(), pos_integer()}
+          ) :: {integer(), binary()} | {:error, term()}
+    def execute_before(_, _, _, _), do: :erlang.nif_error(:nif_not_loaded)
 
     @doc false
     @spec stop(reference()) :: :ok
@@ -378,11 +383,25 @@ defmodule ExMaude.Backend.NIF do
       {:ok, request} ->
         on_admitted.(command)
 
-        case run_native_execute(state.handle, command, request, state.max_response_bytes) do
-          {:ok, {entered, raw}} -> settle(raw, entered, request, from, state)
+        case run_native_execute(state, command, request, watched(from)) do
+          {:ok, {entered, raw}} ->
+            settle(raw, entered, request, from, state)
+
           # The deadline passed while this call waited for a scheduler.
-          {:error, :expired} -> Dispatch.refuse(:dispatch_expired, request, :nif, state)
-          {:error, err} -> stop_on_native_failure(err, state)
+          {:error, :expired} ->
+            Dispatch.refuse(:dispatch_expired, request, :nif, state)
+
+          # The caller was gone on native entry; nothing was written.
+          {:error, :abandoned} ->
+            Dispatch.refuse(:caller_lost, request, :nif, state)
+
+          # The caller died during the command, which killed the interpreter.
+          {:error, :caller_lost} ->
+            Dispatch.completed(:nif, :caller_lost)
+            {:stop, {:shutdown, :caller_lost}, state}
+
+          {:error, err} ->
+            stop_on_native_failure(err, state)
         end
 
       {:error, outcome} ->
@@ -408,9 +427,14 @@ defmodule ExMaude.Backend.NIF do
       {:error, outcome} ->
         # Nobody saw this result, yet the command may have changed the session.
         Dispatch.completed(:nif, outcome, measurements)
-        {:stop, {:shutdown, outcome}, state}
+        {:stop, {:shutdown, outcome}, Dispatch.unseen(request), state}
     end
   end
+
+  # The native call watches this process and releases the interpreter if it
+  # dies. Only local processes can be watched.
+  defp watched({caller, _}) when node(caller) == node(), do: caller
+  defp watched(_), do: self()
 
   # Every error surfaced by the native layer (timeout, EOF, I/O failure,
   # poisoned lock) leaves the subprocess and its reader channel in an
@@ -423,7 +447,7 @@ defmodule ExMaude.Backend.NIF do
     end
 
     Dispatch.completed(:nif, Dispatch.failure_outcome(err))
-    {:stop, {:shutdown, {:native_failure, err.type}}, {:error, err}, state}
+    {:stop, {:shutdown, {:native_failure, err.type}}, Dispatch.retiring({:error, err}), state}
   end
 
   # Stopping only signals the native cleanup thread, which keeps ownership of
@@ -482,14 +506,13 @@ defmodule ExMaude.Backend.NIF do
     end
   end
 
-  defp run_native_execute(handle, command, request, max_response_bytes) do
+  defp run_native_execute(state, command, request, watched) do
     safe_call(fn ->
       Native.execute_before(
-        handle,
+        state.handle,
+        watched,
         command,
-        request.timeout,
-        request.expires_at,
-        max_response_bytes
+        {request.timeout, request.expires_at, state.max_response_bytes}
       )
     end)
   end
@@ -497,13 +520,14 @@ defmodule ExMaude.Backend.NIF do
   # Wraps a NIF call and maps both raised errors and returned `{:error, t}`
   # tuples into a uniform `{:ok, value} | {:error, %Error{}}` shape. The
   # NIFs we wrap return either a successful payload (`reference()` for
-  # `start/1`, `{entered, binary}` for `execute_before/5`) or `{:error, t}`.
-  # `:expired` stays an atom because it alone means nothing was sent.
+  # `start/1`, `{entered, binary}` for `execute_before/4`) or `{:error, t}`.
+  # `:expired`, `:abandoned` and `:caller_lost` stay atoms: the first two mean
+  # nothing was sent, and the last one has no caller to report an error to.
   defp safe_call(fun) do
     case fun.() do
       {entered, output} when is_integer(entered) -> {:ok, {entered, output}}
       handle when is_reference(handle) -> {:ok, handle}
-      {:error, :expired} -> {:error, :expired}
+      {:error, kept} when kept in [:expired, :abandoned, :caller_lost] -> {:error, kept}
       {:error, term} -> {:error, decode_nif_error(term)}
     end
   rescue
@@ -552,7 +576,13 @@ defmodule ExMaude.Backend.NIF do
     command = Command.normalize(Command.load_file(path))
 
     with {:ok, request} <- Dispatch.new(Config.timeout(@default_timeout), deadline),
-         {:ok, {_, raw}} <- run_native_execute(handle, command, request, max_response_bytes),
+         {:ok, {_, raw}} <-
+           run_native_execute(
+             %{handle: handle, max_response_bytes: max_response_bytes},
+             command,
+             request,
+             self()
+           ),
          {:ok, _} <- Parser.parse_backend_response(raw) do
       preload_native_modules(handle, paths, max_response_bytes, deadline)
     else

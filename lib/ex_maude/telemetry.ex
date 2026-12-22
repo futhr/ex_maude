@@ -65,7 +65,8 @@ defmodule ExMaude.Telemetry do
     - `:timeout` - the deadline passed while Maude was running
     - `:caller_lost` - the calling process exited. The worker stops if the
       command had been sent.
-    - `:late_completion` - the result came after the caller stopped waiting
+    - `:late_completion` - the result came more than half a second after the
+      deadline. The caller receives a timeout error and the worker stops.
     - `:response_too_large` or `:transport_error`
   - `:pid` identifies a process. Do not use it as a metric label.
 

@@ -50,6 +50,7 @@ defmodule ExMaude.Pool do
   """
 
   alias ExMaude.{Backend, Error}
+  alias ExMaude.Pool.Owner
 
   @pool_name :ex_maude_pool
   @default_pool_size 4
@@ -57,7 +58,11 @@ defmodule ExMaude.Pool do
   @checkout_timeout_ms 5_000
 
   @doc """
-  Returns the child spec for the pool supervisor.
+  Returns the child spec for the pool.
+
+  Stopping the pool returns once its workers have stopped, so a supervisor
+  that shuts down does not leave an interpreter running behind it. A worker
+  gets five seconds to stop before it is killed.
 
   ## Options
 
@@ -86,16 +91,13 @@ defmodule ExMaude.Pool do
       |> Keyword.drop([:name, :pool_size, :pool_max_overflow, :worker_module])
       |> Keyword.put_new(:pool, name)
 
-    {id, start, restart, shutdown, type, modules} =
-      :poolboy.child_spec(name, pool_config, worker_opts)
-
     %{
-      id: id,
-      start: start,
-      restart: restart,
-      shutdown: shutdown,
-      type: type,
-      modules: modules
+      id: name,
+      start: {Owner, :start_link, [pool_config, worker_opts]},
+      restart: :permanent,
+      shutdown: Owner.shutdown_ms(),
+      type: :worker,
+      modules: [Owner]
     }
   end
 
@@ -145,7 +147,9 @@ defmodule ExMaude.Pool do
         catch
           :exit, reason -> {:error, Error.pool_error(reason)}
         after
-          checkin(worker, pool: pool)
+          # The pool replaces a worker that died while checked out. Checking a
+          # dead one in could hand it to the next caller first.
+          if node(worker) != node() or Process.alive?(worker), do: checkin(worker, pool: pool)
         end
 
       error ->

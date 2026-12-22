@@ -22,6 +22,7 @@
 //!
 //! The process that starts an interpreter owns it. When that process dies the
 //! interpreter is released at once, which also ends a call still in progress.
+//! The caller of a command is watched the same way while the command runs.
 //!
 //! ## Safety
 //!
@@ -46,6 +47,8 @@ mod atoms {
     rustler::atoms! {
         ok,
         expired,
+        abandoned,
+        caller_lost,
         draining,
         timeout,
         response_too_large,
@@ -154,27 +157,41 @@ fn execute_with_timeout(
 /// Execute before an absolute `System.monotonic_time(:millisecond)` deadline.
 ///
 /// Returns the native entry time in nanoseconds with the response, so the
-/// caller can separate scheduler queueing from execution. `:expired` means the
-/// command was never written. After any other error the session is unknown and
-/// the Elixir worker replaces it.
+/// caller can separate scheduler queueing from execution. `:expired` and
+/// `:abandoned` mean the command was never written. After any other error the
+/// session is unknown and the Elixir worker replaces it.
+///
+/// `limits` is `{timeout_ms, deadline_ms, max_response_bytes}`.
+///
+/// `caller` is watched for the duration of the call. If it dies, the
+/// interpreter is released, which ends the wait at once instead of keeping the
+/// worker and a dirty scheduler busy until the deadline.
 #[rustler::nif(schedule = "DirtyIo")]
 fn execute_before(
+    env: Env,
     process: ResourceArc<MaudeProcess>,
+    caller: LocalPid,
     command: String,
-    timeout_ms: u64,
-    deadline_ms: i64,
-    max_response_bytes: u64,
+    limits: (u64, i64, u64),
 ) -> NifResult<(i64, String)> {
+    let (timeout_ms, deadline_ms, max_response_bytes) = limits;
     let entered = monotonic_nanos()?;
     let limit = usize::try_from(max_response_bytes)
         .map_err(|_| response_too_large_error(DEFAULT_MAX_RESPONSE_BYTES))?;
     let remaining = remaining_until(deadline_ms)?;
     let deadline = Deadline::new(timeout_ms, Some(remaining)).map_err(term_error)?;
-    let output = process
-        .0
-        .execute(command, deadline, limit)
-        .map_err(term_error)?;
-    Ok((entered, output))
+
+    let Some(watch) = env.monitor(&process, &caller) else {
+        return Err(Error::Term(Box::new(atoms::abandoned())));
+    };
+    let result = process.0.execute(command, deadline, limit);
+    if !env.demonitor(&process, &watch) {
+        // `down` has run or is about to: whatever came back, nobody is waiting.
+        process.0.release();
+        return Err(Error::Term(Box::new(atoms::caller_lost())));
+    }
+
+    Ok((entered, result.map_err(term_error)?))
 }
 
 /// Kill the subprocess and hand it to its cleanup thread without waiting.
@@ -240,6 +257,8 @@ fn remaining_until(deadline_ms: i64) -> NifResult<Duration> {
 // `Error::Term` wrapping), where `term` is one of:
 //
 //   * `:expired` - the deadline passed before the command was written
+//   * `:abandoned` - the caller was gone before the command was written
+//   * `:caller_lost` - the caller died during the command
 //   * `:draining` - no new interpreters are accepted
 //   * `{:timeout, ms}`
 //   * `{:response_too_large, max_response_bytes}`

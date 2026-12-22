@@ -111,6 +111,9 @@ defmodule ExMaude.Backend.CNode do
 
   @impl GenServer
   def init(opts) do
+    # Supervisor shutdown must run terminate/2 so the bridge is stopped.
+    Process.flag(:trap_exit, true)
+
     maude_path = opts[:maude_path] || Binary.find() || "maude"
     cookie = opts[:cookie] || get_cookie()
     startup_timeout = opts[:startup_timeout_ms] || @default_timeout
@@ -291,6 +294,7 @@ defmodule ExMaude.Backend.CNode do
 
           true = Port.command(port, cookie_frame)
           {:os_pid, os_pid} = Port.info(port, :os_pid)
+          guard_bridge(self(), os_pid)
 
           {:ok,
            %{
@@ -301,6 +305,28 @@ defmodule ExMaude.Backend.CNode do
            }}
         end
     end
+  end
+
+  # A killed worker skips terminate/2, and the bridge does not notice that its
+  # port closed. Without this it would run, with Maude, until the VM stops.
+  # Every other exit has run terminate/2, which stops the bridge and waits for
+  # it; signalling again could reach an unrelated process with a reused id.
+  defp guard_bridge(worker, os_pid) do
+    spawn(fn ->
+      ref = Process.monitor(worker)
+
+      receive do
+        {:DOWN, ^ref, :process, ^worker, :killed} -> signal_bridge(os_pid)
+        {:DOWN, ^ref, :process, ^worker, _} -> :ok
+      end
+    end)
+  end
+
+  defp signal_bridge(os_pid) do
+    System.cmd("kill", ["-TERM", Integer.to_string(os_pid)], stderr_to_stdout: true)
+    :ok
+  rescue
+    _ -> :ok
   end
 
   @doc false
@@ -318,13 +344,20 @@ defmodule ExMaude.Backend.CNode do
         on_admitted.()
         started = System.monotonic_time()
 
+        # Neither a caller that dies nor a shutdown may leave this worker
+        # waiting for the bridge.
+        caller = Process.monitor(elem(from, 0))
+
         response =
           send_cnode_command(
             state.cnode_name,
             operation,
             request.budget,
-            state.max_response_bytes
+            state.max_response_bytes,
+            %{caller: caller, parent: parent()}
           )
+
+        Process.demonitor(caller, [:flush])
 
         measurements = %{
           queue_time: max(started - request.submitted, 0),
@@ -343,6 +376,14 @@ defmodule ExMaude.Backend.CNode do
 
   defp settle(_, {:error, %Error{} = err}, _, _, state), do: stop_on_bridge_failure(err, state)
 
+  defp settle(_, {:error, :caller_lost}, measurements, _, state) do
+    Dispatch.completed(:cnode, :caller_lost, measurements)
+    {:stop, {:shutdown, :caller_lost}, state}
+  end
+
+  # The supervisor asked this worker to stop; terminate/2 stops the bridge.
+  defp settle(_, {:error, {:stopping, reason}}, _, _, state), do: {:stop, reason, state}
+
   defp settle(operation, response, measurements, {request, from}, state) do
     case Dispatch.settle(request, from) do
       :ok ->
@@ -353,7 +394,15 @@ defmodule ExMaude.Backend.CNode do
       {:error, outcome} ->
         # Nobody saw this result, yet the command may have changed the session.
         Dispatch.completed(:cnode, outcome, measurements)
-        {:stop, {:shutdown, outcome}, state}
+        {:stop, {:shutdown, outcome}, Dispatch.unseen(request), state}
+    end
+  end
+
+  defp parent do
+    case Process.get(:"$ancestors") do
+      [pid | _] when is_pid(pid) -> pid
+      [name | _] when is_atom(name) -> Process.whereis(name)
+      _ -> nil
     end
   end
 
@@ -379,15 +428,17 @@ defmodule ExMaude.Backend.CNode do
     end
 
     Dispatch.completed(:cnode, Dispatch.failure_outcome(err))
-    {:stop, {:shutdown, {:bridge_failure, err.type}}, {:error, err}, state}
+    {:stop, {:shutdown, {:bridge_failure, err.type}}, Dispatch.retiring({:error, err}), state}
   end
 
   # Sends a ref-tagged request and selectively receives the matching
   # {ref, reply}. Stale replies from previously timed-out commands carry a
   # different ref, are never matched here, and drain through the GenServer's
   # handle_info catch-all instead of being misattributed.
-  defp send_cnode_command(cnode_name, request, timeout, max_response_bytes) do
+  defp send_cnode_command(cnode_name, request, timeout, max_response_bytes, watch \\ %{}) do
     ref = make_ref()
+    caller = watch[:caller]
+    parent = watch[:parent]
 
     try do
       send(
@@ -397,6 +448,8 @@ defmodule ExMaude.Backend.CNode do
 
       receive do
         {^ref, response} -> normalize_response(response, timeout, max_response_bytes)
+        {:DOWN, ^caller, :process, _, _} -> {:error, :caller_lost}
+        {:EXIT, ^parent, reason} when is_pid(parent) -> {:error, {:stopping, reason}}
       after
         timeout + @reply_grace ->
           {:error, Error.timeout(timeout)}
@@ -568,7 +621,7 @@ defmodule ExMaude.Backend.CNode do
     if state.connected, do: send({:any, state.cnode_name}, :stop)
 
     if state.os_pid do
-      System.cmd("kill", ["-TERM", Integer.to_string(state.os_pid)], stderr_to_stdout: true)
+      signal_bridge(state.os_pid)
       wait_for_os_exit(state.os_pid, 200)
     end
 

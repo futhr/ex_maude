@@ -26,6 +26,11 @@ defmodule ExMaude.Maude do
   alias ExMaude.{Command, Config, Dispatch, Error, Parser, Pool, Preloads, Server, Telemetry}
 
   @default_timeout_ms 5_000
+  # A command that no worker admitted is tried on this many workers in total.
+  # The pool hands out a worker whose caller just died before that worker has
+  # stopped, and it prefers the most recently returned one, so a retry can meet
+  # another such worker.
+  @attempts 5
   @search_timeout_ms 30_000
 
   @doc """
@@ -303,20 +308,46 @@ defmodule ExMaude.Maude do
   # Bypass the telemetry span so the calling function can wrap it instead.
   defp do_execute(command, opts) do
     timeout = Keyword.get(opts, :timeout, Config.timeout(@default_timeout_ms))
-    deadline = Keyword.get(opts, :deadline_ms, :none)
-
     # The +1s keeps the checkout wait from expiring before a worker whose
     # in-flight command is about to hit its own deadline frees up.
-    with {:ok, checkout} <- Dispatch.new(timeout + 1_000, deadline) do
-      Pool.transaction(
-        fn worker ->
-          Server.execute(worker, command, timeout: timeout, deadline_ms: deadline)
-        end,
-        checkout_timeout: checkout.budget,
-        pool: Keyword.get(opts, :pool, :ex_maude_pool)
-      )
+    wait = timeout + 1_000
+
+    limits = %{
+      timeout: timeout,
+      deadline: Keyword.get(opts, :deadline_ms, :none),
+      waiting_until: System.monotonic_time(:millisecond) + wait
+    }
+
+    attempt(command, opts, limits, wait, @attempts)
+  end
+
+  defp attempt(command, opts, limits, wait, attempts) do
+    with {:ok, checkout} <- Dispatch.new(wait, limits.deadline) do
+      result =
+        Pool.transaction(
+          fn worker ->
+            Server.execute(worker, command, timeout: limits.timeout, deadline_ms: limits.deadline)
+          end,
+          checkout_timeout: checkout.budget,
+          pool: Keyword.get(opts, :pool, :ex_maude_pool)
+        )
+
+      # A worker can retire between checkout and this command, for example when
+      # its previous caller died. It never saw the command, so another worker
+      # may run it without repeating anything. All attempts share one wait for
+      # a worker, so retrying cannot take longer than a single attempt may.
+      left = limits.waiting_until - System.monotonic_time(:millisecond)
+
+      if attempts > 1 and left > 0 and never_admitted?(result),
+        do: attempt(command, opts, limits, left, attempts - 1),
+        else: result
     end
   end
+
+  defp never_admitted?({:error, %Error{type: :pool_error, details: %{reason: reason}}}),
+    do: Dispatch.never_admitted?(reason)
+
+  defp never_admitted?(_), do: false
 
   @doc """
   Returns the Maude interpreter version, e.g. `{:ok, "3.5.1"}`.

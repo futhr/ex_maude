@@ -201,9 +201,21 @@ bytes, retiring the worker rather than silently replacing those bytes.
 Command timeouts count from the call to the worker. A command that expires or
 loses its caller before it reaches Maude is never sent; its timeout error has
 `dispatched: false` in `details`. If the caller of a running command dies, the
-worker is replaced, because the session may have changed. Pass `:deadline_ms`, a
-`System.monotonic_time(:millisecond)` timestamp, to bound the wait for a worker
-and the command together.
+worker is replaced at once, because the session may have changed. Pass
+`:deadline_ms`, a `System.monotonic_time(:millisecond)` timestamp, to bound the
+wait for a worker and the command together.
+
+A call that fails with a timeout, a crash or an oversized response returns after
+its worker has stopped, so the pool never hands that worker out again. A worker
+can also stop before it has seen a command, for example because its previous
+caller died. `ExMaude.Maude` then runs the command on another worker, inside the
+same wait for a worker. It never repeats a command that may have reached Maude:
+a worker that was killed or crashed returns a `:pool_error`.
+
+Stopping a pool waits for its workers, for up to 6.5 seconds. An orderly VM stop
+therefore leaves no interpreter running, including one that is busy with a
+command. An abrupt halt gives no such guarantee: a busy Port or NIF interpreter
+keeps running, and a C-Node bridge ends with its command's deadline.
 
 ### Running the NIF backend
 

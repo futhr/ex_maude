@@ -9,16 +9,24 @@
 #     interpreter: readers observe EOF)
 #   * `slow ...` lines answer after half a second
 #   * `quit` exits cleanly
-#   * FAKE_MAUDE_JOURNAL names a directory where every command is recorded in
-#     a file named after this process, before the command is handled
+#   * `delay SECONDS ...` lines answer after that many seconds
+#   * FAKE_MAUDE_JOURNAL names a directory where every command is recorded
+#     before it is handled, in one file per interpreter whose name starts with
+#     the process id
 #   * anything else is echoed back as a String result so tests can correlate
 #     each response with the exact command that produced it
+
+journal=
+if [ -n "$FAKE_MAUDE_JOURNAL" ]; then
+  # Process ids are reused; the suffix keeps one file per interpreter.
+  journal=$(mktemp "$FAKE_MAUDE_JOURNAL/$$.XXXXXX") || exit 1
+fi
 
 printf 'Maude> '
 
 while IFS= read -r line; do
-  if [ -n "$FAKE_MAUDE_JOURNAL" ]; then
-    printf '%s\n' "$line" >>"$FAKE_MAUDE_JOURNAL/$$"
+  if [ -n "$journal" ]; then
+    printf '%s\n' "$line" >>"$journal"
   fi
   case "$line" in
     quit*)
@@ -32,6 +40,12 @@ while IFS= read -r line; do
       ;;
     slow*)
       sleep 0.5
+      printf 'result String: "echo:%s"\nMaude> ' "$line"
+      ;;
+    delay*)
+      # Unquoted on purpose: the second word is the duration.
+      set -- $line
+      sleep "$2"
       printf 'result String: "echo:%s"\nMaude> ' "$line"
       ;;
     die*)
