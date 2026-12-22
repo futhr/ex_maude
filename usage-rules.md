@@ -198,6 +198,27 @@ bytes, retiring the worker rather than silently replacing those bytes.
 | `:cnode` | Uses a C bridge and Erlang distribution. Requires `epmd` and the compiled bridge; benchmark it against Port for the target workload. |
 | `:nif` | Native code drives the Maude subprocess through pipes. A native crash can crash the VM even though Maude itself remains a subprocess. |
 
+Command timeouts count from the call to the worker. A command that expires or
+loses its caller before it reaches Maude is never sent; its timeout error has
+`dispatched: false` in `details`. If the caller of a running command dies, the
+worker is replaced, because the session may have changed. Pass `:deadline_ms`, a
+`System.monotonic_time(:millisecond)` timestamp, to bound the wait for a worker
+and the command together.
+
+### Running the NIF backend
+
+Prefer `:port` unless a measurement of your own workload favors the NIF. Each
+running NIF command occupies one dirty I/O scheduler. The VM has ten by default
+(`+SDio`) and also uses them for file reads and for loading modules, so more
+concurrent commands than schedulers delay both. Keep the total of
+`pool_size + pool_max_overflow` over all NIF pools below that number.
+
+- On shutdown, stop the NIF pools, then call `ExMaude.Backend.NIF.drain/1`. It
+  waits until every interpreter is reaped and refuses new ones until the VM
+  restarts. An abrupt halt cannot guarantee this cleanup.
+- Restart the VM to upgrade the native library. In-place upgrades are not
+  supported. Do not purge the NIF modules in a running VM.
+
 Precompiled NIF binaries are attached to GitHub releases and verified by
 checksums shipped in the Hex package for macOS aarch64/x86_64, Linux gnu/musl
 × aarch64/x86_64, and Windows gnu/msvc. On platforms outside that list, force

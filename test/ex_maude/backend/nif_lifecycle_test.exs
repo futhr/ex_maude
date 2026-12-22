@@ -148,6 +148,102 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
     end
   end
 
+  describe "owner loss" do
+    test "killing a worker ends its native call and child long before the timeout" do
+      pid = start_fake_worker()
+      os_pid = os_pid(pid)
+      ref = Process.monitor(pid)
+      test_pid = self()
+
+      spawn(fn ->
+        send(test_pid, :calling)
+        NIF.execute(pid, "hang", timeout: 60_000)
+      end)
+
+      assert_receive :calling
+      Process.sleep(100)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+      assert_process_gone(os_pid)
+      assert_no_pending_cleanup()
+    end
+
+    test "a worker retires when its caller dies during a command" do
+      pid = start_fake_worker()
+      ref = Process.monitor(pid)
+      {caller, caller_ref} = spawn_monitor(fn -> NIF.execute(pid, "slow", timeout: 5_000) end)
+      Process.sleep(100)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_ref, _, _, :killed}
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 3_000
+    end
+
+    test "a command queued by a dead caller is dropped without retiring the worker" do
+      pid = start_fake_worker()
+      :ok = :sys.suspend(pid)
+      {caller, ref} = spawn_monitor(fn -> NIF.execute(pid, "never", timeout: 5_000) end)
+      Process.sleep(50)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^ref, _, _, :killed}
+      :ok = :sys.resume(pid)
+      assert {:ok, response} = NIF.execute(pid, "next", timeout: 1_000)
+      assert response =~ "echo:next"
+    end
+  end
+
+  describe "deadlines" do
+    test "an expired startup deadline spawns nothing" do
+      before = NIF.Native.last_spawned_pid()
+      deadline = System.monotonic_time(:millisecond)
+      assert {:error, :expired} = NIF.Native.start_before(@fake_maude, 1_000, deadline)
+      assert NIF.Native.last_spawned_pid() == before
+    end
+
+    test "one startup deadline bounds the prompt and every preload" do
+      Process.flag(:trap_exit, true)
+      started = System.monotonic_time(:millisecond)
+
+      assert {:error, {:nif_start_failed, %Error{type: :timeout}}} =
+               NIF.start_link(
+                 maude_path: @fake_silent,
+                 pool: :nif_lifecycle_test_pool,
+                 preload_modules: [],
+                 startup_deadline_ms: started + 100
+               )
+
+      assert System.monotonic_time(:millisecond) - started < 2_000
+    end
+
+    test "negative and distant deadlines use the VM clock domain" do
+      handle = NIF.Native.start(@fake_maude)
+      now = System.monotonic_time(:millisecond)
+      assert {entered, output} = NIF.Native.execute_before(handle, "a", 1_000, now + 1_000, 1_024)
+      assert output =~ "echo:a"
+      assert_in_delta System.convert_time_unit(entered, :nanosecond, :millisecond), now, 1_000
+
+      assert {_, _} = NIF.Native.execute_before(handle, "b", 1_000, 9_000_000_000_000_000, 1_024)
+      assert {:error, :expired} = NIF.Native.execute_before(handle, "c", 1_000, now - 1, 1_024)
+      assert :ok = NIF.Native.stop(handle)
+    end
+  end
+
+  describe "telemetry" do
+    test "separates queueing from execution and reports cleanup" do
+      attach([:command_complete, :cleanup])
+      pid = start_fake_worker()
+      assert {:ok, _} = NIF.execute(pid, "x", timeout: 1_000)
+
+      assert_receive {:command_complete, measurements, %{outcome: :ok, result: :ok, pid: ^pid}}
+      assert measurements.queue_time >= 0
+      assert measurements.duration > 0
+      assert measurements.response_size > 0
+
+      NIF.execute(pid, "hang", timeout: 50)
+      assert_receive {:command_complete, _, %{outcome: :timeout, result: :error, pid: ^pid}}
+      assert_receive {:cleanup, %{duration: _, pending_cleanups: _}, %{outcome: :ok, pid: ^pid}}
+    end
+  end
+
   describe "response isolation across worker restarts" do
     test "a command after a timeout never receives the timed-out command's output" do
       pool_name = :nif_lifecycle_pool
@@ -205,6 +301,35 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
           {:cont, nil}
       end
     end) || flunk("pool never recovered an available worker")
+  end
+
+  defp os_pid(worker) do
+    to_string(NIF.Native.child_pid(:sys.get_state(worker).handle))
+  end
+
+  defp assert_no_pending_cleanup do
+    Enum.reduce_while(1..100, nil, fn _, _ ->
+      case NIF.Native.cleanup_status() do
+        {_, 0} -> {:halt, :ok}
+        _ -> {:cont, Process.sleep(10) && nil}
+      end
+    end) || flunk("native cleanup did not finish")
+  end
+
+  defp attach(events) do
+    test_pid = self()
+    handler = "nif-lifecycle-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach_many(
+      handler,
+      Enum.map(events, &[:ex_maude, :server, &1]),
+      fn [_, _, event], measurements, metadata, _ ->
+        send(test_pid, {event, measurements, metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   defp assert_process_gone(os_pid) do

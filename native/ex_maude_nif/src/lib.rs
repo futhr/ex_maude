@@ -1,37 +1,52 @@
 //! ExMaude NIF — Rust-side management of a Maude subprocess.
 //!
-//! Each `MaudeProcess` owns a child process plus a dedicated reader thread
-//! that streams raw output chunks onto a `crossbeam_channel`. NIF entry points
-//! drain the channel with `recv_timeout`, which gives us per-command deadlines
-//! that `std::io` does not offer for child stdout pipes.
+//! `process` owns the child, its reader and writer threads and their cleanup.
+//! `response` frames prompts. Both are independent of the BEAM and tested with
+//! `cargo test`; this file only adapts them to NIF calls.
 //!
 //! Byte-level (not line-level) reads are necessary because Maude emits its
 //! `Maude>` prompt **without a trailing newline**, so `read_line` would block
 //! forever while waiting for the next byte from the user.
 //!
-//! All blocking entry points (`start`, `execute_with_timeout`,
-//! `execute_with_limit`, `stop`) run on the `DirtyIo` scheduler — the work is
-//! I/O wait on the Maude pipe, not CPU.
+//! Only starting and executing wait on Maude, and those run on the `DirtyIo`
+//! scheduler. Every other entry point returns without waiting, so stopping an
+//! interpreter works even when all dirty I/O schedulers are occupied.
+//!
+//! ## Deadlines
+//!
+//! A call can wait for a dirty scheduler after its caller has given up. The
+//! absolute deadline is therefore checked again on entry, before the command
+//! is written, and before a response is accepted.
+//!
+//! ## Ownership
+//!
+//! The process that starts an interpreter owns it. When that process dies the
+//! interpreter is released at once, which also ends a call still in progress.
 //!
 //! ## Safety
 //!
 //! NIFs share the BEAM's OS process. A segfault in this crate crashes the
 //! entire VM. Rustler wraps every `#[rustler::nif]` body in
 //! `std::panic::catch_unwind`, so Rust `panic!`s become Elixir exceptions,
-//! but we still avoid `unwrap` and convert poisoned mutexes to returned
-//! errors as a matter of hygiene.
+//! but we still avoid `unwrap` as a matter of hygiene.
+//!
+//! Interpreter threads run code from this library and Rustler registers no
+//! unload callback. Never purge the module; replace the VM to upgrade it.
 
-use crossbeam_channel::{bounded, Receiver, Sender};
-use rustler::{Error, NifResult, ResourceArc};
-use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use process::{Deadline, Interpreter, ProcessError};
+use response::ReadError;
+use rustler::sys::{enif_monotonic_time, ErlNifTimeUnit, ERL_NIF_TIME_ERROR};
+use rustler::{Atom, Env, Error, LocalPid, Monitor, NifResult, ResourceArc};
+use std::time::Duration;
+
+mod process;
+mod response;
 
 mod atoms {
     rustler::atoms! {
+        ok,
+        expired,
+        draining,
         timeout,
         response_too_large,
         eof,
@@ -41,63 +56,14 @@ mod atoms {
 }
 
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const READER_BUF_SIZE: usize = 4096;
-const READER_CHANNEL_CAPACITY: usize = 64;
-const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 const STARTUP_TIMEOUT_MS: u64 = 10_000;
-static LAST_SPAWNED_PID: AtomicU32 = AtomicU32::new(0);
 
-mod response;
-
-use response::ReaderMsg;
-
-/// Wrapper around the Maude subprocess and its output reader thread.
-///
-/// Maude's stdout and stderr share one OS pipe. Combining the descriptors in
-/// the child preserves write order: if separate reader threads were merged in
-/// user space, a prompt from stdout could overtake an error from stderr and
-/// leak that error into the following command's response.
-pub struct MaudeProcess {
-    child: Mutex<Option<Child>>,
-    writer: Mutex<Option<Sender<WriteRequest>>>,
-    rx: Receiver<ReaderMsg>,
-    readers: Mutex<Vec<JoinHandle<()>>>,
-    pending: Mutex<Vec<u8>>,
-}
+pub struct MaudeProcess(Interpreter);
 
 #[rustler::resource_impl]
-impl rustler::Resource for MaudeProcess {}
-
-struct WriteRequest {
-    command: String,
-    reply: Sender<Result<(), String>>,
-}
-
-impl Drop for MaudeProcess {
-    fn drop(&mut self) {
-        // Resource destructors may run on ordinary BEAM schedulers. Kill is
-        // nonblocking; process reaping and thread joins belong off-scheduler.
-        self.writer
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let child = self
-            .child
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let readers = std::mem::take(self.readers.get_mut().unwrap_or_else(|e| e.into_inner()));
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = thread::Builder::new()
-                .name("maude-reaper".into())
-                .spawn(move || {
-                    terminate_child(&mut child);
-                    for reader in readers {
-                        join_with_timeout(reader, READER_JOIN_TIMEOUT);
-                    }
-                });
-        }
+impl rustler::Resource for MaudeProcess {
+    fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {
+        self.0.release();
     }
 }
 
@@ -110,291 +76,171 @@ fn nif_loaded() -> bool {
 
 #[rustler::nif]
 fn last_spawned_pid() -> u32 {
-    LAST_SPAWNED_PID.load(Ordering::Relaxed)
+    process::last_spawned_pid()
 }
 
-/// Start a new Maude subprocess.
+/// Start a new Maude subprocess owned by the calling process.
 #[rustler::nif(schedule = "DirtyIo")]
-fn start(maude_path: String) -> NifResult<ResourceArc<MaudeProcess>> {
-    start_process(maude_path, STARTUP_TIMEOUT_MS)
+fn start(env: Env, maude_path: String) -> NifResult<ResourceArc<MaudeProcess>> {
+    start_process(env, &maude_path, STARTUP_TIMEOUT_MS, None)
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn start_with_timeout(
+    env: Env,
     maude_path: String,
     startup_timeout_ms: u64,
 ) -> NifResult<ResourceArc<MaudeProcess>> {
-    start_process(maude_path, startup_timeout_ms)
+    start_process(env, &maude_path, startup_timeout_ms, None)
+}
+
+/// Start before an absolute `System.monotonic_time(:millisecond)` deadline.
+/// Nothing is spawned when it has already passed.
+#[rustler::nif(schedule = "DirtyIo")]
+fn start_before(
+    env: Env,
+    maude_path: String,
+    startup_timeout_ms: u64,
+    deadline_ms: i64,
+) -> NifResult<ResourceArc<MaudeProcess>> {
+    let remaining = remaining_until(deadline_ms)?;
+    start_process(env, &maude_path, startup_timeout_ms, Some(remaining))
 }
 
 fn start_process(
-    maude_path: String,
-    startup_timeout_ms: u64,
+    env: Env,
+    maude_path: &str,
+    timeout_ms: u64,
+    remaining: Option<Duration>,
 ) -> NifResult<ResourceArc<MaudeProcess>> {
-    let (output_reader, output_writer) =
-        os_pipe::pipe().map_err(|e| io_error(format!("output pipe failed: {e}")))?;
-    let error_writer = output_writer
-        .try_clone()
-        .map_err(|e| io_error(format!("output pipe clone failed: {e}")))?;
+    let deadline = Deadline::new(timeout_ms, remaining).map_err(term_error)?;
+    let interpreter = Interpreter::spawn(maude_path).map_err(term_error)?;
+    let resource = ResourceArc::new(MaudeProcess(interpreter));
 
-    let mut child = Command::new(&maude_path)
-        .args(["-no-banner", "-no-wrap", "-no-advise", "-interactive"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(output_writer))
-        .stderr(Stdio::from(error_writer))
-        .spawn()
-        .map_err(|e| io_error(format!("spawn failed: {e}")))?;
-
-    LAST_SPAWNED_PID.store(child.id(), Ordering::Relaxed);
-
-    let Some(stdin) = child.stdin.take() else {
-        terminate_child(&mut child);
-        return Err(io_error("failed to capture stdin"));
-    };
-
-    // Bound unread native output so a busy interpreter cannot outrun the NIF
-    // caller and allocate an unbounded queue between scheduler turns.
-    let (tx, rx) = bounded::<ReaderMsg>(READER_CHANNEL_CAPACITY);
-    let output_handle = spawn_reader(Box::new(output_reader), tx, "output");
-
-    let (writer_tx, writer_rx) = bounded::<WriteRequest>(1);
-    let writer_handle = spawn_writer(stdin, writer_rx);
-    let process = MaudeProcess {
-        child: Mutex::new(Some(child)),
-        writer: Mutex::new(Some(writer_tx)),
-        rx,
-        readers: Mutex::new(vec![output_handle, writer_handle]),
-        pending: Mutex::new(Vec::new()),
-    };
-
-    if let Err(error) = read_until_prompt(&process, startup_timeout_ms, DEFAULT_MAX_RESPONSE_BYTES)
-    {
-        shutdown_process(&process);
-        return Err(error);
+    // Watch the owner before the first wait, so its death also ends startup.
+    if env.monitor(&resource, &env.pid()).is_none() {
+        resource.0.release();
+        return Err(io_error("the owning process has exited"));
     }
 
-    Ok(ResourceArc::new(process))
+    if let Err(error) = resource
+        .0
+        .await_prompt(deadline, DEFAULT_MAX_RESPONSE_BYTES)
+    {
+        resource.0.release();
+        return Err(term_error(error));
+    }
+
+    Ok(resource)
 }
 
 /// Execute a Maude command, returning everything before the next prompt.
 ///
-/// `timeout_ms` is the per-command deadline. On timeout, the subprocess is
-/// left running but in an indeterminate state — the Elixir wrapper stops
-/// the worker so the pool replaces it with a fresh process.
+/// `timeout_ms` counts from native entry and the default 16 MiB response limit
+/// applies. Workers use `execute_before`, which also covers queueing.
 #[rustler::nif(schedule = "DirtyIo")]
 fn execute_with_timeout(
     process: ResourceArc<MaudeProcess>,
     command: String,
     timeout_ms: u64,
 ) -> NifResult<String> {
-    execute_command(&process, command, timeout_ms, DEFAULT_MAX_RESPONSE_BYTES)
+    let deadline = Deadline::new(timeout_ms, None).map_err(term_error)?;
+    process
+        .0
+        .execute(command, deadline, DEFAULT_MAX_RESPONSE_BYTES)
+        .map_err(term_error)
 }
 
-/// Execute with an explicit response-size ceiling supplied by the Elixir
-/// worker. The old three-argument NIF remains for compatibility with direct
-/// tests and defaults to the documented 16 MiB limit.
+/// Execute before an absolute `System.monotonic_time(:millisecond)` deadline.
+///
+/// Returns the native entry time in nanoseconds with the response, so the
+/// caller can separate scheduler queueing from execution. `:expired` means the
+/// command was never written. After any other error the session is unknown and
+/// the Elixir worker replaces it.
 #[rustler::nif(schedule = "DirtyIo")]
-fn execute_with_limit(
+fn execute_before(
     process: ResourceArc<MaudeProcess>,
     command: String,
     timeout_ms: u64,
+    deadline_ms: i64,
     max_response_bytes: u64,
-) -> NifResult<String> {
+) -> NifResult<(i64, String)> {
+    let entered = monotonic_nanos()?;
     let limit = usize::try_from(max_response_bytes)
         .map_err(|_| response_too_large_error(DEFAULT_MAX_RESPONSE_BYTES))?;
-    execute_command(&process, command, timeout_ms, limit)
+    let remaining = remaining_until(deadline_ms)?;
+    let deadline = Deadline::new(timeout_ms, Some(remaining)).map_err(term_error)?;
+    let output = process
+        .0
+        .execute(command, deadline, limit)
+        .map_err(term_error)?;
+    Ok((entered, output))
 }
 
-/// Stop the subprocess.
-#[rustler::nif(schedule = "DirtyIo")]
-fn stop(process: ResourceArc<MaudeProcess>) -> NifResult<()> {
-    shutdown_process(&process);
-    Ok(())
+/// Kill the subprocess and hand it to its cleanup thread without waiting.
+/// `cleaned` reports when the child is reaped and its threads are joined.
+#[rustler::nif]
+fn stop(process: ResourceArc<MaudeProcess>) -> Atom {
+    process.0.release();
+    atoms::ok()
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
+#[rustler::nif]
+fn cleaned(process: ResourceArc<MaudeProcess>) -> bool {
+    process.0.cleaned()
+}
+
+/// `{owned, cleaning}`: interpreters not yet fully cleaned up, and how many of
+/// those have been released and are waiting for their cleanup to finish.
+#[rustler::nif]
+fn cleanup_status() -> (usize, usize) {
+    process::status()
+}
+
+/// Refuse new interpreters until the VM restarts.
+#[rustler::nif]
+fn close_admission() -> Atom {
+    process::close_admission();
+    atoms::ok()
+}
+
+#[rustler::nif]
 fn child_pid(process: ResourceArc<MaudeProcess>) -> NifResult<u32> {
-    let child = process.child.lock().map_err(|_| poison_error("child"))?;
-    child.as_ref().map(Child::id).ok_or_else(eof_error)
-}
-
-fn wait_with_timeout(child: &mut Child, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(_) => return,
-        }
-    }
+    process.0.pid().ok_or_else(eof_error)
 }
 
 /// Check whether the subprocess is still running.
-#[rustler::nif(schedule = "DirtyIo")]
+#[rustler::nif]
 fn alive(process: ResourceArc<MaudeProcess>) -> bool {
-    let Ok(mut child) = process.child.lock() else {
-        return false;
-    };
-
-    child
-        .as_mut()
-        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    process.0.alive()
 }
 
-fn spawn_reader(
-    mut reader: Box<dyn Read + Send>,
-    tx: Sender<ReaderMsg>,
-    source: &'static str,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = [0u8; READER_BUF_SIZE];
-
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    let _ = tx.send(ReaderMsg::Eof);
-                    return;
-                }
-                Ok(n) => {
-                    if tx.send(ReaderMsg::Data(buf[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(ReaderMsg::Io(format!("{source} read failed: {e}")));
-                    return;
-                }
-            }
-        }
-    })
-}
-
-fn spawn_writer(mut stdin: ChildStdin, requests: Receiver<WriteRequest>) -> JoinHandle<()> {
-    thread::spawn(move || {
-        while let Ok(request) = requests.recv() {
-            let result = writeln!(stdin, "{}", request.command)
-                .and_then(|_| stdin.flush())
-                .map_err(|e| e.to_string());
-            let failed = result.is_err();
-            let _ = request.reply.send(result);
-            if failed {
-                return;
-            }
-        }
-    })
-}
-
-fn execute_command(
-    process: &MaudeProcess,
-    command: String,
-    timeout_ms: u64,
-    limit: usize,
-) -> NifResult<String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let writer = process
-        .writer
-        .lock()
-        .map_err(|_| poison_error("writer"))?
-        .as_ref()
-        .cloned()
-        .ok_or_else(eof_error)?;
-    let (reply, result) = bounded(1);
-    writer
-        .send_timeout(
-            WriteRequest { command, reply },
-            deadline.saturating_duration_since(Instant::now()),
-        )
-        .map_err(|_| timeout_error(timeout_ms))?;
-    match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(())) => read_until_deadline(process, timeout_ms, limit, deadline),
-        Ok(Err(error)) => Err(io_error(error)),
-        Err(_) => Err(timeout_error(timeout_ms)),
+/// The clock behind `System.monotonic_time/1`. Only scheduler threads may read
+/// it, so private threads work with a Rust `Instant` derived from it here.
+fn monotonic_nanos() -> NifResult<i64> {
+    // SAFETY: takes a plain enum and reports misuse through its return value.
+    match unsafe { enif_monotonic_time(ErlNifTimeUnit::ERL_NIF_NSEC) } {
+        ERL_NIF_TIME_ERROR => Err(io_error("the VM clock is unavailable")),
+        now => Ok(now),
     }
 }
 
-/// Drain stdout chunks until a line-boundary prompt is found.
-fn read_until_prompt(
-    process: &MaudeProcess,
-    timeout_ms: u64,
-    max_response_bytes: usize,
-) -> NifResult<String> {
-    read_until_deadline(
-        process,
-        timeout_ms,
-        max_response_bytes,
-        Instant::now() + Duration::from_millis(timeout_ms),
-    )
-}
-
-fn read_until_deadline(
-    process: &MaudeProcess,
-    timeout_ms: u64,
-    max_response_bytes: usize,
-    deadline: Instant,
-) -> NifResult<String> {
-    response::read_until_deadline(
-        &process.rx,
-        &process.pending,
-        timeout_ms,
-        max_response_bytes,
-        deadline,
-    )
-    .map_err(|error| match error {
-        response::ReadError::Timeout(ms) => timeout_error(ms),
-        response::ReadError::ResponseTooLarge(limit) => response_too_large_error(limit),
-        response::ReadError::Eof => eof_error(),
-        response::ReadError::Io(message) => io_error(message),
-        response::ReadError::LockPoisoned(what) => poison_error(what),
-    })
-}
-
-fn shutdown_process(process: &MaudeProcess) {
-    process
-        .writer
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let child = process
-        .child
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(mut child) = child {
-        terminate_child(&mut child);
+fn remaining_until(deadline_ms: i64) -> NifResult<Duration> {
+    let nanos = i128::from(deadline_ms) * 1_000_000 - i128::from(monotonic_nanos()?);
+    if nanos <= 0 {
+        return Err(term_error(ProcessError::Expired));
     }
-    if let Ok(mut readers) = process.readers.lock() {
-        for handle in readers.drain(..) {
-            join_with_timeout(handle, READER_JOIN_TIMEOUT);
-        }
-    }
-}
-
-fn terminate_child(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(None)) {
-        let _ = child.kill();
-    }
-    wait_with_timeout(child, READER_JOIN_TIMEOUT);
-}
-
-fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) {
-    // std::thread::JoinHandle has no timed join — poll cheaply for `is_finished`
-    // and bail out after `timeout`. The reader is bounded by `read` on a piped
-    // stdout that has already been closed by `child.kill()`, so this normally
-    // returns instantly.
-    let deadline = Instant::now() + timeout;
-
-    while Instant::now() < deadline {
-        if handle.is_finished() {
-            let _ = handle.join();
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+    // Callers take the minimum with their own timeout, so saturating is safe.
+    Ok(Duration::from_nanos(
+        u64::try_from(nanos).unwrap_or(u64::MAX),
+    ))
 }
 
 // Errors are returned to Elixir as `{:error, term}` (Rustler's standard
 // `Error::Term` wrapping), where `term` is one of:
 //
+//   * `:expired` - the deadline passed before the command was written
+//   * `:draining` - no new interpreters are accepted
 //   * `{:timeout, ms}`
 //   * `{:response_too_large, max_response_bytes}`
 //   * `:eof`
@@ -402,6 +248,18 @@ fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) {
 //   * `{:lock_poisoned, what}`
 //
 // The wrapper module in `lib/ex_maude/backend/nif.ex` pattern-matches on these.
+
+fn term_error(error: ProcessError) -> Error {
+    match error {
+        ProcessError::Expired => Error::Term(Box::new(atoms::expired())),
+        ProcessError::Draining => Error::Term(Box::new(atoms::draining())),
+        ProcessError::Read(ReadError::Timeout(ms)) => timeout_error(ms),
+        ProcessError::Read(ReadError::ResponseTooLarge(limit)) => response_too_large_error(limit),
+        ProcessError::Read(ReadError::Eof) => eof_error(),
+        ProcessError::Read(ReadError::Io(message)) => io_error(message),
+        ProcessError::Read(ReadError::LockPoisoned(what)) => poison_error(what),
+    }
+}
 
 fn timeout_error(ms: u64) -> Error {
     Error::Term(Box::new((atoms::timeout(), ms)))

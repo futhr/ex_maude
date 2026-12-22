@@ -101,10 +101,42 @@ defmodule ExMaude.Backend.PortLifecycleTest do
 
       assert {:reply, {:error, %Error{type: :busy}}, ^state} =
                Port.handle_call(
-                 {:execute, "reduce in NAT : 1 .", 100},
+                 {:execute, "reduce in NAT : 1 .", elem(ExMaude.Dispatch.new(100), 1)},
                  {self(), make_ref()},
                  state
                )
+    end
+  end
+
+  describe "caller loss" do
+    test "a worker retires when its caller dies during a command" do
+      pid = start_fake_worker()
+      ref = Process.monitor(pid)
+      {caller, caller_ref} = spawn_monitor(fn -> Port.execute(pid, "hang", timeout: 60_000) end)
+      Process.sleep(100)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^caller_ref, _, _, :killed}
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 1_000
+    end
+
+    test "a caller that exits after its reply leaves the worker in use" do
+      pid = start_fake_worker()
+      {_, ref} = spawn_monitor(fn -> {:ok, _} = Port.execute(pid, "first") end)
+      assert_receive {:DOWN, ^ref, _, _, :normal}, 1_000
+      assert {:ok, response} = Port.execute(pid, "second")
+      assert response =~ "echo:second"
+    end
+  end
+
+  describe "absolute deadline" do
+    test "shortens the command timeout" do
+      pid = start_fake_worker()
+      started = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{type: :timeout, details: %{timeout_ms: 60_000}}} =
+               Port.execute(pid, "hang", timeout: 60_000, deadline_ms: started + 100)
+
+      assert System.monotonic_time(:millisecond) - started < 2_000
     end
   end
 

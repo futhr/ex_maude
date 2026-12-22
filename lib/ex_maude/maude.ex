@@ -23,7 +23,7 @@ defmodule ExMaude.Maude do
   See `ExMaude.Telemetry` for full event documentation and integration examples.
   """
 
-  alias ExMaude.{Command, Config, Error, Parser, Pool, Preloads, Server, Telemetry}
+  alias ExMaude.{Command, Config, Dispatch, Error, Parser, Pool, Preloads, Server, Telemetry}
 
   @default_timeout_ms 5_000
   @search_timeout_ms 30_000
@@ -275,6 +275,16 @@ defmodule ExMaude.Maude do
 
   Use this for commands not covered by the high-level API.
 
+  ## Options
+
+    * `:timeout` - Maximum time in ms, counted once a worker is available
+      (default: 5000). Waiting for a worker has a separate limit of this value
+      plus 1000 ms.
+    * `:deadline_ms` - Optional `System.monotonic_time(:millisecond)` timestamp
+      that bounds waiting for a worker and execution together. `reduce/3`,
+      `rewrite/3`, `search/4` and `parse/3` accept it too.
+    * `:pool` - Registered pool name (default: `:ex_maude_pool`)
+
   ## Examples
 
       ExMaude.Maude.execute("show module NAT .")
@@ -293,16 +303,19 @@ defmodule ExMaude.Maude do
   # Bypass the telemetry span so the calling function can wrap it instead.
   defp do_execute(command, opts) do
     timeout = Keyword.get(opts, :timeout, Config.timeout(@default_timeout_ms))
+    deadline = Keyword.get(opts, :deadline_ms, :none)
 
     # The +1s keeps the checkout wait from expiring before a worker whose
     # in-flight command is about to hit its own deadline frees up.
-    Pool.transaction(
-      fn worker ->
-        Server.execute(worker, command, timeout: timeout)
-      end,
-      checkout_timeout: timeout + 1_000,
-      pool: Keyword.get(opts, :pool, :ex_maude_pool)
-    )
+    with {:ok, checkout} <- Dispatch.new(timeout + 1_000, deadline) do
+      Pool.transaction(
+        fn worker ->
+          Server.execute(worker, command, timeout: timeout, deadline_ms: deadline)
+        end,
+        checkout_timeout: checkout.budget,
+        pool: Keyword.get(opts, :pool, :ex_maude_pool)
+      )
+    end
   end
 
   @doc """

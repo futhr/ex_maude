@@ -128,6 +128,7 @@ not determine application latency.
 | Timeout | Bounds |
 | ------- | ------ |
 | command `:timeout` | one Maude command; on expiry the worker **restarts** |
+| command `:deadline_ms` | waiting for a worker plus the command, as a monotonic timestamp |
 | `Pool.transaction` `:checkout_timeout` | the wait for a free worker |
 | `Pool.broadcast` `:timeout` | per-worker budget; keep it ≥ the command timeout |
 
@@ -196,7 +197,8 @@ jurisdictions, authority levels, and approval gates.
 ```text
 [:ex_maude, :command,  :start | :stop | :exception]
 [:ex_maude, :server,   :start | :command_start |
-                       :command_complete | :timeout | :crash]
+                       :command_complete | :timeout | :crash |
+                       :cleanup]
 [:ex_maude, :pool,     :checkout, :start | :stop]
 [:ex_maude, :iot,      :detect_conflicts, :start | :stop]
 [:ex_maude, :ai,       :detect_conflicts, :start | :stop]

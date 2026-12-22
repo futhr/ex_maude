@@ -71,7 +71,7 @@ defmodule ExMaude.Backend.NIFTest do
       expected_type = if Backend.available?(:nif), do: :nif_error, else: :nif_not_loaded
 
       assert {:stop, {:shutdown, {:native_failure, ^expected_type}}, {:error, error}, ^state} =
-               NIF.handle_call({:execute, "reduce in NAT : 1 .", 10}, self(), state)
+               NIF.handle_call({:execute, "reduce in NAT : 1 .", request()}, from(), state)
 
       assert error.type == expected_type
     end
@@ -81,7 +81,7 @@ defmodule ExMaude.Backend.NIFTest do
       expected_type = if Backend.available?(:nif), do: :nif_error, else: :nif_not_loaded
 
       assert {:stop, {:shutdown, {:native_failure, ^expected_type}}, {:error, error}, ^state} =
-               NIF.handle_call({:load_file, "/tmp/missing.maude", 10}, self(), state)
+               NIF.handle_call({:load_file, "/tmp/missing.maude", request()}, from(), state)
 
       assert error.type == expected_type
     end
@@ -115,8 +115,13 @@ defmodule ExMaude.Backend.NIFTest do
         assert catch_error(NIF.Native.execute_with_timeout(make_ref(), "cmd", 10)) ==
                  :nif_not_loaded
 
-        assert catch_error(NIF.Native.execute_with_limit(make_ref(), "cmd", 10, 1024)) ==
+        assert catch_error(NIF.Native.execute_before(make_ref(), "cmd", 10, 0, 1024)) ==
                  :nif_not_loaded
+
+        assert catch_error(NIF.Native.start_before("maude", 10, 0)) == :nif_not_loaded
+        assert catch_error(NIF.Native.cleaned(make_ref())) == :nif_not_loaded
+        assert catch_error(NIF.Native.cleanup_status()) == :nif_not_loaded
+        assert catch_error(NIF.Native.close_admission()) == :nif_not_loaded
 
         assert catch_error(NIF.Native.stop(make_ref())) == :nif_not_loaded
         assert catch_error(NIF.Native.alive(make_ref())) == :nif_not_loaded
@@ -141,5 +146,12 @@ defmodule ExMaude.Backend.NIFTest do
         end
       end
     end
+  end
+
+  defp from, do: {self(), make_ref()}
+
+  defp request do
+    {:ok, request} = ExMaude.Dispatch.new(1_000)
+    request
   end
 end

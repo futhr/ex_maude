@@ -53,8 +53,21 @@ defmodule ExMaude.Telemetry do
     data, so the secure default is `false`.
 
   `[:ex_maude, :server, :command_complete]`
-  - Measurements: `%{response_size: integer}` when available
-  - Metadata also includes `%{result: :ok | :error}`
+  - Measurements, when available: `%{response_size: integer, queue_time: integer,
+    duration: integer}`. `queue_time` runs from submission until the backend
+    starts on the command (for NIF this includes waiting for a dirty scheduler)
+    and `duration` from there to completion, both in native time units.
+  - Metadata also includes `%{result: :ok | :error, outcome: outcome}`, where
+    `outcome` is one of:
+    - `:ok`, or `:error` when Maude reported an error
+    - `:dispatch_expired` - the deadline passed before the command was sent;
+      the worker stays in use and no `:command_start` may precede this event
+    - `:timeout` - the deadline passed while Maude was running
+    - `:caller_lost` - the calling process exited. The worker stops if the
+      command had been sent.
+    - `:late_completion` - the result came after the caller stopped waiting
+    - `:response_too_large` or `:transport_error`
+  - `:pid` identifies a process. Do not use it as a metric label.
 
   `[:ex_maude, :server, :timeout]`
   - Measurements: `%{timeout_ms: integer}` (Port also reports `buffer_size`)
@@ -66,6 +79,15 @@ defmodule ExMaude.Telemetry do
   `[:ex_maude, :server, :crash]`
   - Measurements: `%{exit_status: integer}`
   - The Maude OS process exited unexpectedly.
+
+  `[:ex_maude, :server, :cleanup]`
+  - NIF only, when a worker stops its interpreter. A worker that is killed or
+    shut down by its supervisor cleans up without emitting this event.
+  - Measurements: `%{duration: integer, pending_cleanups: integer}`.
+    `pending_cleanups` counts released interpreters in the VM that are not yet
+    reaped.
+  - Metadata also includes `%{outcome: :ok | :pending}`. `:pending` means
+    cleanup continues in the background.
 
   ### Pool Events
 
@@ -217,6 +239,7 @@ defmodule ExMaude.Telemetry do
       [:ex_maude, :server, :command_complete],
       [:ex_maude, :server, :timeout],
       [:ex_maude, :server, :crash],
+      [:ex_maude, :server, :cleanup],
       [:ex_maude, :pool, :checkout, :start],
       [:ex_maude, :pool, :checkout, :stop],
       [:ex_maude, :iot, :detect_conflicts, :start],
@@ -250,6 +273,8 @@ defmodule ExMaude.Telemetry do
 
   @server_measurement_keys [
     :duration,
+    :queue_time,
+    :pending_cleanups,
     :response_size,
     :command_bytes,
     :timeout_ms,

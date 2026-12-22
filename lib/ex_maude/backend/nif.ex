@@ -9,8 +9,10 @@ defmodule ExMaude.Backend.NIF do
 
   ## Features
 
-    * Per-command timeouts enforced inside the NIF
-    * Runs all blocking operations on the `DirtyIo` scheduler
+    * Per-command deadlines that include time spent waiting for the worker and
+      for a scheduler; an expired command is never sent to Maude
+    * Waits for Maude on the `DirtyIo` schedulers; stopping never waits there
+    * Cleanup threads reserved before each interpreter starts
     * Structured error returns (`:timeout`, `:eof`, `:io_error`, `:lock_poisoned`)
 
   ## Trade-offs
@@ -20,6 +22,19 @@ defmodule ExMaude.Backend.NIF do
       Rust `panic!` becomes an Elixir exception; segfaults from `unsafe`
       code are still fatal.
     * More complex deployment than the Port backend.
+    * **Shared schedulers** — each running command occupies one dirty I/O
+      scheduler until it finishes. The VM has ten by default and also uses them
+      for file operations, so enough long commands delay unrelated file I/O.
+      Port does not have this cost. Prefer Port unless you measured a benefit.
+
+  ## Shutdown and upgrades
+
+  An interpreter belongs to its worker and is killed when the worker exits,
+  including a forced exit. Stop the pools, then call `drain/1` to wait until
+  every child has been reaped.
+
+  Native code cannot be upgraded in place. Replace the VM to deploy a new
+  version, and never purge the backend's modules in a running one.
 
   ## Configuration
 
@@ -48,11 +63,13 @@ defmodule ExMaude.Backend.NIF do
   use GenServer
   require Logger
 
-  alias ExMaude.{Binary, Command, Config, Error, Parser, Preloads, Telemetry}
+  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Parser, Preloads, Telemetry}
 
   @default_timeout 30_000
   @default_max_response_bytes 16 * 1024 * 1024
   @maximum_response_bytes 2_147_483_000
+  @cleanup_wait_ms 400
+  @cleanup_poll_ms 5
 
   @typedoc """
   Internal state for the NIF backend GenServer.
@@ -133,13 +150,30 @@ defmodule ExMaude.Backend.NIF do
     def execute_with_timeout(_, _, _), do: :erlang.nif_error(:nif_not_loaded)
 
     @doc false
-    @spec execute_with_limit(reference(), String.t(), non_neg_integer(), pos_integer()) ::
-            binary() | {:error, term()}
-    def execute_with_limit(_, _, _, _), do: :erlang.nif_error(:nif_not_loaded)
+    @spec start_before(String.t(), non_neg_integer(), integer()) ::
+            reference() | {:error, term()}
+    def start_before(_, _, _), do: :erlang.nif_error(:nif_not_loaded)
 
     @doc false
-    @spec stop(reference()) :: :ok | {:error, term()}
+    @spec execute_before(reference(), String.t(), non_neg_integer(), integer(), pos_integer()) ::
+            {integer(), binary()} | {:error, term()}
+    def execute_before(_, _, _, _, _), do: :erlang.nif_error(:nif_not_loaded)
+
+    @doc false
+    @spec stop(reference()) :: :ok
     def stop(_), do: :erlang.nif_error(:nif_not_loaded)
+
+    @doc false
+    @spec cleaned(reference()) :: boolean()
+    def cleaned(_), do: :erlang.nif_error(:nif_not_loaded)
+
+    @doc false
+    @spec cleanup_status() :: {non_neg_integer(), non_neg_integer()}
+    def cleanup_status, do: :erlang.nif_error(:nif_not_loaded)
+
+    @doc false
+    @spec close_admission() :: :ok
+    def close_admission, do: :erlang.nif_error(:nif_not_loaded)
 
     @doc false
     @spec alive(reference()) :: boolean()
@@ -163,6 +197,10 @@ defmodule ExMaude.Backend.NIF do
   ## Options
 
     * `:maude_path` - Path to Maude executable (optional, auto-detected)
+    * `:startup_timeout_ms` - Limit for the first prompt (default: 10000)
+    * `:startup_deadline_ms` - Optional `System.monotonic_time(:millisecond)`
+      timestamp that bounds startup and all preloads together. Without it each
+      preload has its own timeout.
 
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -176,24 +214,19 @@ defmodule ExMaude.Backend.NIF do
 
   ## Options
 
-    * `:timeout` - Maximum time to wait in milliseconds (default: 30000)
+    * `:timeout` - Maximum time to wait in milliseconds, counted from this
+      call (default: 30000)
+    * `:deadline_ms` - Optional `System.monotonic_time(:millisecond)` timestamp
+      that shortens the timeout
+
+  A timeout error whose details contain `dispatched: false` means Maude never
+  received the command.
   """
   @spec execute(GenServer.server(), String.t(), keyword()) ::
           {:ok, String.t()} | {:error, term()}
   def execute(server, command, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, Config.timeout(@default_timeout))
-
-    try do
-      GenServer.call(server, {:execute, command, timeout}, timeout + 1_000)
-    catch
-      :exit, {:timeout, _} ->
-        {:error, Error.timeout(timeout)}
-
-      :exit, {{:shutdown, reason}, _} ->
-        # The worker stopped mid-call (e.g. it was checked out again in the
-        # narrow window between a failure reply and the pool reaping it).
-        {:error, Error.pool_error({:worker_stopped, reason})}
-    end
+    Dispatch.call(server, :execute, command, timeout, Keyword.get(opts, :deadline_ms, :none))
   end
 
   @impl ExMaude.Backend
@@ -205,14 +238,7 @@ defmodule ExMaude.Backend.NIF do
   """
   @spec load_file(GenServer.server(), Path.t()) :: :ok | {:error, term()}
   def load_file(server, path) do
-    timeout = Config.timeout(@default_timeout)
-    GenServer.call(server, {:load_file, path, timeout}, timeout + 1_000)
-  catch
-    :exit, {:timeout, _} ->
-      {:error, Error.timeout(Config.timeout(@default_timeout))}
-
-    :exit, {{:shutdown, reason}, _} ->
-      {:error, Error.pool_error({:worker_stopped, reason})}
+    Dispatch.call(server, :load_file, path, Config.timeout(@default_timeout))
   end
 
   @impl ExMaude.Backend
@@ -235,6 +261,42 @@ defmodule ExMaude.Backend.NIF do
     GenServer.stop(server, :normal)
   end
 
+  @doc """
+  Waits until every NIF interpreter in this VM has been cleaned up.
+
+  Call this during host shutdown, after stopping all pools and workers that use
+  this backend. It refuses new interpreters for the rest of the VM's lifetime,
+  then waits until each child is reaped and its threads have ended.
+
+  Returns `{:error, {:pending, count}}` if interpreters remain after `timeout`
+  milliseconds, for example because a worker is still running. It may be called
+  again. Returns `:ok` immediately when the native library is not loaded.
+  """
+  @spec drain(non_neg_integer()) :: :ok | {:error, {:pending, pos_integer()}}
+  def drain(timeout \\ 5_000) when is_integer(timeout) and timeout >= 0 do
+    if ExMaude.Backend.available?(:nif) do
+      Native.close_admission()
+      await_drained(System.monotonic_time(:millisecond) + timeout)
+    else
+      :ok
+    end
+  end
+
+  defp await_drained(deadline) do
+    case Native.cleanup_status() do
+      {0, _} ->
+        :ok
+
+      {owned, _} ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          {:error, {:pending, owned}}
+        else
+          Process.sleep(@cleanup_poll_ms)
+          await_drained(deadline)
+        end
+    end
+  end
+
   # Server callbacks
 
   @impl GenServer
@@ -243,11 +305,17 @@ defmodule ExMaude.Backend.NIF do
     pool = Keyword.get(opts, :pool, :ex_maude_pool)
     preload_modules = Preloads.for_pool(pool, opts[:preload_modules])
     startup_timeout = opts[:startup_timeout_ms] || 10_000
+    startup_deadline = Keyword.get(opts, :startup_deadline_ms, :none)
     max_response_bytes = response_limit(opts[:max_response_bytes])
 
-    case start_native(maude_path, startup_timeout) do
+    case start_native(maude_path, startup_timeout, startup_deadline) do
       {:ok, handle} ->
-        case preload_native_modules(handle, preload_modules, max_response_bytes) do
+        case preload_native_modules(
+               handle,
+               preload_modules,
+               max_response_bytes,
+               startup_deadline
+             ) do
           :ok ->
             Preloads.mark_loaded(pool, preload_modules)
             emit_telemetry(:start, %{maude_path: maude_path})
@@ -260,7 +328,7 @@ defmodule ExMaude.Backend.NIF do
              }}
 
           {:error, reason} ->
-            Native.stop(handle)
+            retire(handle)
             {:stop, {:preload_failed, reason}}
         end
 
@@ -270,39 +338,17 @@ defmodule ExMaude.Backend.NIF do
   end
 
   @impl GenServer
-  def handle_call({:execute, command, timeout}, _, %{handle: handle} = state) do
-    command = Command.normalize(command)
-    Telemetry.command_started(:nif, command)
-
-    case run_native_execute(handle, command, timeout, state.max_response_bytes) do
-      {:ok, raw} ->
-        result = Parser.parse_backend_response(raw)
-        emit_telemetry(:command_complete, %{success: match?({:ok, _}, result)})
-        {:reply, result, state}
-
-      {:error, err} ->
-        stop_on_native_failure(err, state)
-    end
+  def handle_call({:execute, command, request}, from, state) do
+    run(Command.normalize(command), request, from, state, fn command ->
+      Telemetry.command_started(:nif, command)
+    end)
   end
 
-  def handle_call({:load_file, path, timeout}, _, %{handle: handle} = state) do
-    case run_native_execute(
-           handle,
-           Command.normalize(Command.load_file(path)),
-           timeout,
-           state.max_response_bytes
-         ) do
-      {:ok, raw} ->
-        result =
-          case Parser.parse_backend_response(raw) do
-            {:ok, _} -> :ok
-            {:error, _} = err -> err
-          end
+  def handle_call({:load_file, path, request}, from, state) do
+    command = Command.normalize(Command.load_file(path))
 
-        {:reply, result, state}
-
-      {:error, err} ->
-        stop_on_native_failure(err, state)
+    with {:reply, {:ok, _}, state} <- run(command, request, from, state, fn _ -> :ok end) do
+      {:reply, :ok, state}
     end
   end
 
@@ -323,14 +369,47 @@ defmodule ExMaude.Backend.NIF do
   @impl GenServer
   def terminate(reason, %{handle: handle}) do
     Logger.debug("ExMaude.Backend.NIF terminating: #{inspect(reason)}")
-
-    try do
-      if handle, do: Native.stop(handle)
-    rescue
-      _ -> :ok
-    end
-
+    if handle, do: retire(handle)
     :ok
+  end
+
+  defp run(command, request, from, state, on_admitted) do
+    case Dispatch.admit(request, from) do
+      {:ok, request} ->
+        on_admitted.(command)
+
+        case run_native_execute(state.handle, command, request, state.max_response_bytes) do
+          {:ok, {entered, raw}} -> settle(raw, entered, request, from, state)
+          # The deadline passed while this call waited for a scheduler.
+          {:error, :expired} -> Dispatch.refuse(:dispatch_expired, request, :nif, state)
+          {:error, err} -> stop_on_native_failure(err, state)
+        end
+
+      {:error, outcome} ->
+        Dispatch.refuse(outcome, request, :nif, state)
+    end
+  end
+
+  defp settle(raw, entered, request, from, state) do
+    entered = System.convert_time_unit(entered, :nanosecond, :native)
+
+    measurements = %{
+      queue_time: max(entered - request.submitted, 0),
+      duration: System.monotonic_time() - entered,
+      response_size: byte_size(raw)
+    }
+
+    case Dispatch.settle(request, from) do
+      :ok ->
+        result = Parser.parse_backend_response(raw)
+        Dispatch.completed(:nif, Dispatch.result_outcome(result), measurements)
+        {:reply, result, state}
+
+      {:error, outcome} ->
+        # Nobody saw this result, yet the command may have changed the session.
+        Dispatch.completed(:nif, outcome, measurements)
+        {:stop, {:shutdown, outcome}, state}
+    end
   end
 
   # Every error surfaced by the native layer (timeout, EOF, I/O failure,
@@ -343,17 +422,57 @@ defmodule ExMaude.Backend.NIF do
       emit_telemetry(:timeout, %{timeout_ms: err.details.timeout_ms})
     end
 
-    emit_telemetry(:command_complete, %{success: false})
+    Dispatch.completed(:nif, Dispatch.failure_outcome(err))
     {:stop, {:shutdown, {:native_failure, err.type}}, {:error, err}, state}
   end
 
-  defp start_native(maude_path, startup_timeout) do
-    case safe_call(fn -> Native.start_with_timeout(maude_path, startup_timeout) end) do
+  # Stopping only signals the native cleanup thread, which keeps ownership of
+  # the child if it is not reaped within this wait.
+  defp retire(handle) do
+    started = System.monotonic_time()
+    Native.stop(handle)
+    outcome = await_cleaned(handle, System.monotonic_time(:millisecond) + @cleanup_wait_ms)
+    {_, pending} = Native.cleanup_status()
+
+    emit_telemetry(:cleanup, %{
+      duration: System.monotonic_time() - started,
+      pending_cleanups: pending,
+      outcome: outcome
+    })
+  rescue
+    _ -> :ok
+  end
+
+  defp await_cleaned(handle, deadline) do
+    cond do
+      Native.cleaned(handle) ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        :pending
+
+      true ->
+        Process.sleep(@cleanup_poll_ms)
+        await_cleaned(handle, deadline)
+    end
+  end
+
+  defp start_native(maude_path, timeout, deadline) do
+    start = fn ->
+      if deadline == :none,
+        do: Native.start_with_timeout(maude_path, timeout),
+        else: Native.start_before(maude_path, timeout, deadline)
+    end
+
+    case safe_call(start) do
       {:ok, handle} when is_reference(handle) ->
         {:ok, handle}
 
       {:ok, other} ->
         {:error, {:nif_start_failed, Error.exception(:nif_error, inspect(other))}}
+
+      {:error, :expired} ->
+        {:error, {:nif_start_failed, Error.timeout(timeout)}}
 
       {:error, %Error{type: :nif_not_loaded} = err} ->
         {:error, {:nif_not_loaded, err.message}}
@@ -363,20 +482,28 @@ defmodule ExMaude.Backend.NIF do
     end
   end
 
-  defp run_native_execute(handle, command, timeout, max_response_bytes) do
+  defp run_native_execute(handle, command, request, max_response_bytes) do
     safe_call(fn ->
-      Native.execute_with_limit(handle, command, timeout, max_response_bytes)
+      Native.execute_before(
+        handle,
+        command,
+        request.timeout,
+        request.expires_at,
+        max_response_bytes
+      )
     end)
   end
 
   # Wraps a NIF call and maps both raised errors and returned `{:error, t}`
   # tuples into a uniform `{:ok, value} | {:error, %Error{}}` shape. The
   # NIFs we wrap return either a successful payload (`reference()` for
-  # `start/1`, `binary()` for the execute functions) or `{:error, t}`.
+  # `start/1`, `{entered, binary}` for `execute_before/5`) or `{:error, t}`.
+  # `:expired` stays an atom because it alone means nothing was sent.
   defp safe_call(fun) do
     case fun.() do
-      output when is_binary(output) -> {:ok, output}
+      {entered, output} when is_integer(entered) -> {:ok, {entered, output}}
       handle when is_reference(handle) -> {:ok, handle}
+      {:error, :expired} -> {:error, :expired}
       {:error, term} -> {:error, decode_nif_error(term)}
     end
   rescue
@@ -399,6 +526,10 @@ defmodule ExMaude.Backend.NIF do
   defp decode_nif_error({:timeout, ms}) when is_integer(ms), do: Error.timeout(ms)
   defp decode_nif_error({:response_too_large, bytes}), do: Error.response_too_large(bytes)
   defp decode_nif_error(:eof), do: Error.crash(0)
+
+  defp decode_nif_error(:draining),
+    do: Error.exception(:nif_error, "the NIF backend is draining and accepts no new workers")
+
   defp decode_nif_error({:io_error, msg}), do: Error.exception(:nif_error, msg)
 
   defp decode_nif_error({:lock_poisoned, what}),
@@ -415,21 +546,17 @@ defmodule ExMaude.Backend.NIF do
     )
   end
 
-  defp preload_native_modules(_, [], _), do: :ok
+  defp preload_native_modules(_, [], _, _), do: :ok
 
-  defp preload_native_modules(handle, [path | paths], max_response_bytes) do
-    timeout = Config.timeout(@default_timeout)
+  defp preload_native_modules(handle, [path | paths], max_response_bytes, deadline) do
+    command = Command.normalize(Command.load_file(path))
 
-    with {:ok, raw} <-
-           run_native_execute(
-             handle,
-             Command.normalize(Command.load_file(path)),
-             timeout,
-             max_response_bytes
-           ),
+    with {:ok, request} <- Dispatch.new(Config.timeout(@default_timeout), deadline),
+         {:ok, {_, raw}} <- run_native_execute(handle, command, request, max_response_bytes),
          {:ok, _} <- Parser.parse_backend_response(raw) do
-      preload_native_modules(handle, paths, max_response_bytes)
+      preload_native_modules(handle, paths, max_response_bytes, deadline)
     else
+      {:error, :expired} -> {:error, {path, Error.timeout(Config.timeout(@default_timeout))}}
       {:error, reason} -> {:error, {path, reason}}
     end
   end

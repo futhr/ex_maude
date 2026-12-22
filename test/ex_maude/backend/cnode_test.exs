@@ -110,7 +110,11 @@ defmodule ExMaude.Backend.CNodeTest do
       state = %CNode{connected: true, cnode_name: :missing_cnode}
 
       assert {:stop, {:shutdown, {:bridge_failure, type}}, {:error, error}, ^state} =
-               CNode.handle_call({:execute, "reduce in NAT : 1 .", 1}, self(), state)
+               CNode.handle_call(
+                 {:execute, "reduce in NAT : 1 .", request(50)},
+                 {self(), make_ref()},
+                 state
+               )
 
       assert type in [:timeout, :cnode_error]
       assert error.type == type
@@ -153,5 +157,10 @@ defmodule ExMaude.Backend.CNodeTest do
 
       assert {:noreply, ^state} = CNode.handle_info(:unrelated, state)
     end
+  end
+
+  defp request(timeout) do
+    {:ok, request} = ExMaude.Dispatch.new(timeout)
+    request
   end
 end

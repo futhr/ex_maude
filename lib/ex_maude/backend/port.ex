@@ -46,7 +46,7 @@ defmodule ExMaude.Backend.Port do
   use GenServer
   require Logger
 
-  alias ExMaude.{Binary, Command, Config, Error, Preloads, Telemetry}
+  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Preloads, Telemetry}
 
   @default_timeout_ms 5_000
   @default_max_response_bytes 16 * 1024 * 1024
@@ -67,7 +67,10 @@ defmodule ExMaude.Backend.Port do
           from: GenServer.from(),
           ref: reference(),
           timer: reference(),
-          timeout: pos_integer()
+          timeout: pos_integer(),
+          request: map(),
+          started: integer(),
+          caller_ref: reference()
         }
 
   @typedoc """
@@ -141,18 +144,7 @@ defmodule ExMaude.Backend.Port do
   @impl ExMaude.Backend
   def execute(server, command, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, Config.timeout(@default_timeout_ms))
-
-    try do
-      GenServer.call(server, {:execute, command, timeout}, timeout + 1_000)
-    catch
-      :exit, {:timeout, _} ->
-        {:error, Error.timeout(timeout)}
-
-      :exit, {{:shutdown, reason}, _} ->
-        # The worker stopped mid-call (e.g. it was checked out again in the
-        # narrow window between a timeout reply and the pool reaping it).
-        {:error, Error.pool_error({:worker_stopped, reason})}
-    end
+    Dispatch.call(server, :execute, command, timeout, Keyword.get(opts, :deadline_ms, :none))
   end
 
   @impl ExMaude.Backend
@@ -243,13 +235,19 @@ defmodule ExMaude.Backend.Port do
   end
 
   @impl GenServer
-  def handle_call({:execute, command, timeout}, from, %{pending: nil} = state) do
-    command = Command.port_command(command)
+  def handle_call({:execute, command, request}, from, %{pending: nil} = state) do
+    case Dispatch.admit(request, from) do
+      {:ok, request} ->
+        command = Command.port_command(command)
 
-    if Port.command(state.port, command, [:nosuspend]) do
-      begin_command(command, timeout, from, state)
-    else
-      {:reply, {:error, Error.new(:busy, "Maude input pipe is full")}, state}
+        if Port.command(state.port, command, [:nosuspend]) do
+          begin_command(command, request, from, state)
+        else
+          {:reply, {:error, Error.new(:busy, "Maude input pipe is full")}, state}
+        end
+
+      {:error, outcome} ->
+        Dispatch.refuse(outcome, request, :port, state)
     end
   end
 
@@ -272,16 +270,7 @@ defmodule ExMaude.Backend.Port do
 
     case prompt_offset(state.scan_tail, chunk, state.buffer_size) do
       {:ok, offset} when offset <= state.max_response_bytes ->
-        raw = assemble_response(chunks, offset)
-        response = parse_response(raw)
-        reply_to_pending(state.pending, response)
-
-        emit_telemetry(:command_complete, %{
-          success: match?({:ok, _}, response),
-          response_size: byte_size(raw)
-        })
-
-        {:noreply, reset_response(%{state | pending: nil})}
+        complete_command(assemble_response(chunks, offset), state)
 
       {:ok, _} ->
         response_too_large(%{state | buffer_size: buffer_size})
@@ -319,6 +308,8 @@ defmodule ExMaude.Backend.Port do
       timeout_ms: pending.timeout
     })
 
+    Dispatch.completed(:port, :timeout, pending_times(pending))
+
     # Maude is still chewing on the timed-out command; its eventual output
     # would be misattributed to the next caller. Stop so the pool replaces
     # this worker with a fresh process. {:shutdown, _} keeps logs quiet.
@@ -329,6 +320,13 @@ defmodule ExMaude.Backend.Port do
     # The timer fired after its command completed (cancel_timer lost the
     # race); the ref no longer matches the pending command, so drop it.
     {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{pending: %{caller_ref: ref}} = state) do
+    # The command may already have changed the session, and its response has
+    # no recipient. Stop instead of handing that state to the next caller.
+    Dispatch.completed(:port, :caller_lost, pending_times(state.pending))
+    {:stop, {:shutdown, :caller_lost}, %{state | pending: nil}}
   end
 
   def handle_info({:DOWN, ref, :process, owner, _}, %{owner_ref: ref, owner: owner} = state)
@@ -349,14 +347,53 @@ defmodule ExMaude.Backend.Port do
 
   # Private functions
 
-  defp begin_command(command, timeout, from, state) do
+  defp begin_command(command, request, {caller, _} = from, state) do
     ref = make_ref()
-    timer = Process.send_after(self(), {:command_timeout, ref}, timeout)
+    timer = Process.send_after(self(), {:command_timeout, ref}, request.budget)
 
     Telemetry.command_started(:port, command)
 
-    pending = %{from: from, ref: ref, timer: timer, timeout: timeout}
+    pending = %{
+      from: from,
+      ref: ref,
+      timer: timer,
+      timeout: request.timeout,
+      request: request,
+      started: System.monotonic_time(),
+      caller_ref: Process.monitor(caller)
+    }
+
     {:noreply, reset_response(%{state | pending: pending})}
+  end
+
+  defp complete_command(raw, %{pending: nil} = state) do
+    # Output without a command, such as a prompt repeated by the interpreter.
+    outcome = Dispatch.result_outcome(parse_response(raw))
+    Dispatch.completed(:port, outcome, %{response_size: byte_size(raw)})
+    {:noreply, reset_response(state)}
+  end
+
+  defp complete_command(raw, %{pending: pending} = state) do
+    measurements = Map.put(pending_times(pending), :response_size, byte_size(raw))
+
+    case Dispatch.settle(pending.request, pending.from) do
+      :ok ->
+        response = parse_response(raw)
+        reply_to_pending(pending, response)
+        Dispatch.completed(:port, Dispatch.result_outcome(response), measurements)
+        {:noreply, reset_response(%{state | pending: nil})}
+
+      {:error, outcome} ->
+        Dispatch.completed(:port, outcome, measurements)
+        {:stop, {:shutdown, outcome}, reset_response(%{state | pending: nil})}
+    end
+  end
+
+  defp pending_times(pending) do
+    %{
+      queue_time: max(pending.started - pending.request.submitted, 0),
+      duration: System.monotonic_time() - pending.started
+    }
   end
 
   defp shutdown_maude(state) do
@@ -604,6 +641,7 @@ defmodule ExMaude.Backend.Port do
 
     emit_telemetry(:command_complete, %{
       success: false,
+      outcome: :response_too_large,
       response_size: state.buffer_size,
       max_response_bytes: state.max_response_bytes
     })
@@ -615,6 +653,7 @@ defmodule ExMaude.Backend.Port do
 
   defp reply_to_pending(pending, response) do
     Process.cancel_timer(pending.timer)
+    Process.demonitor(pending.caller_ref, [:flush])
     GenServer.reply(pending.from, response)
   end
 

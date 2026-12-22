@@ -11,12 +11,12 @@ rust-version = "1.91"
 [lib]
 name = "ex_maude_nif"
 crate-type = ["cdylib"]
-# The loadable NIF needs BEAM symbols. Test its VM-independent reader directly.
+# The loadable NIF needs BEAM symbols. Test its VM-independent modules directly.
 test = false
 
 [[test]]
-name = "response_reader"
-path = "src/response.rs"
+name = "vm_independent"
+path = "src/process_harness.rs"
 
 [dependencies]
 rustler = "0.39"

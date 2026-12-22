@@ -35,6 +35,10 @@ defmodule ExMaude.TelemetryTest do
       assert [:ex_maude, :pool, :checkout, :stop] in events
     end
 
+    test "includes native cleanup events" do
+      assert [:ex_maude, :server, :cleanup] in Telemetry.events()
+    end
+
     test "includes iot events" do
       events = Telemetry.events()
 
@@ -295,7 +299,7 @@ defmodule ExMaude.TelemetryTest do
       # Span events end in a phase; server worker events are point-in-time
       # lifecycle markers and end in the action itself.
       phases = [:start, :stop, :exception]
-      lifecycle_actions = [:start, :command_start, :command_complete, :timeout, :crash]
+      lifecycle_actions = [:start, :command_start, :command_complete, :timeout, :crash, :cleanup]
 
       for event <- events do
         assert length(event) >= 3
@@ -385,7 +389,7 @@ defmodule ExMaude.TelemetryTest do
   describe "events/0 additional tests" do
     test "returns the full list of public events" do
       events = Telemetry.events()
-      assert length(events) == 15
+      assert length(events) == 16
 
       assert [:ex_maude, :ai, :detect_conflicts, :start] in events
       assert [:ex_maude, :ai, :detect_conflicts, :stop] in events

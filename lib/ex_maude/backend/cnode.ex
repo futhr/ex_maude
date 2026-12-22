@@ -38,7 +38,7 @@ defmodule ExMaude.Backend.CNode do
   use GenServer
   require Logger
 
-  alias ExMaude.{Binary, Command, Config, Error, Parser, Preloads, Telemetry}
+  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Parser, Preloads, Telemetry}
 
   @default_timeout 30_000
   @default_max_response_bytes 16 * 1024 * 1024
@@ -87,35 +87,12 @@ defmodule ExMaude.Backend.CNode do
   @impl ExMaude.Backend
   def execute(server, command, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, Config.timeout(@default_timeout))
-
-    try do
-      GenServer.call(server, {:execute, command, timeout}, timeout + 1_000)
-    catch
-      :exit, {:timeout, _} ->
-        {:error, Error.timeout(timeout)}
-
-      :exit, {{:shutdown, reason}, _} ->
-        # The worker stopped mid-call (e.g. it was checked out again in the
-        # narrow window between a failure reply and the pool reaping it).
-        {:error, Error.pool_error({:worker_stopped, reason})}
-    end
+    Dispatch.call(server, :execute, command, timeout, Keyword.get(opts, :deadline_ms, :none))
   end
 
   @impl ExMaude.Backend
   def load_file(server, path) do
-    timeout = Config.timeout(@default_timeout)
-
-    case GenServer.call(server, {:load_file, path, timeout}, timeout + 1_000) do
-      :ok -> :ok
-      {:ok, _} -> :ok
-      error -> error
-    end
-  catch
-    :exit, {:timeout, _} ->
-      {:error, Error.timeout(Config.timeout(@default_timeout))}
-
-    :exit, {{:shutdown, reason}, _} ->
-      {:error, Error.pool_error({:worker_stopped, reason})}
+    Dispatch.call(server, :load_file, path, Config.timeout(@default_timeout))
   end
 
   @impl ExMaude.Backend
@@ -171,54 +148,20 @@ defmodule ExMaude.Backend.CNode do
   end
 
   @impl GenServer
-  def handle_call({:execute, command, timeout}, _, %{connected: true} = state) do
+  def handle_call({:execute, command, request}, from, %{connected: true} = state) do
     command = Command.normalize(command)
-    Telemetry.command_started(:cnode, command)
 
-    case send_cnode_command(
-           state.cnode_name,
-           {:execute, command},
-           timeout,
-           state.max_response_bytes
-         ) do
-      {:ok, raw} ->
-        result = Parser.parse_backend_response(raw)
-        emit_telemetry(:command_complete, %{success: match?({:ok, _}, result)})
-        {:reply, result, state}
-
-      {:error, %Error{} = err} ->
-        stop_on_bridge_failure(err, state)
-
-      other ->
-        {:reply, {:error, Error.exception(:cnode_error, inspect(other))}, state}
-    end
+    run({:execute, command}, request, from, state, fn ->
+      Telemetry.command_started(:cnode, command)
+    end)
   end
 
   def handle_call({:execute, _, _}, _, %{connected: false} = state) do
     {:reply, {:error, Error.exception(:not_connected, "C-Node not connected")}, state}
   end
 
-  def handle_call({:load_file, path, timeout}, _, %{connected: true} = state) do
-    case send_cnode_command(
-           state.cnode_name,
-           {:load_file, path},
-           timeout,
-           state.max_response_bytes
-         ) do
-      :ok ->
-        {:reply, :ok, state}
-
-      {:ok, output} ->
-        {:reply, parse_load_response(output), state}
-
-      {:error, output} when is_binary(output) ->
-        # Semantic load failure (Maude warning/error text) — the session is
-        # still healthy, keep the worker.
-        {:reply, {:error, Error.from_output(output)}, state}
-
-      {:error, %Error{} = err} ->
-        stop_on_bridge_failure(err, state)
-    end
+  def handle_call({:load_file, path, request}, from, %{connected: true} = state) do
+    run({:load_file, path}, request, from, state, fn -> :ok end)
   end
 
   def handle_call({:load_file, _, _}, _, %{connected: false} = state) do
@@ -369,6 +312,63 @@ defmodule ExMaude.Backend.CNode do
 
   def encode_cookie_handshake(_), do: {:error, :invalid_cookie}
 
+  defp run(operation, request, from, state, on_admitted) do
+    case Dispatch.admit(request, from) do
+      {:ok, request} ->
+        on_admitted.()
+        started = System.monotonic_time()
+
+        response =
+          send_cnode_command(
+            state.cnode_name,
+            operation,
+            request.budget,
+            state.max_response_bytes
+          )
+
+        measurements = %{
+          queue_time: max(started - request.submitted, 0),
+          duration: System.monotonic_time() - started
+        }
+
+        settle(operation, response, measurements, {request, from}, state)
+
+      {:error, outcome} ->
+        Dispatch.refuse(outcome, request, :cnode, state)
+    end
+  end
+
+  defp settle(_, {:error, %Error{type: :timeout}}, _, {request, _}, state),
+    do: stop_on_bridge_failure(Error.timeout(request.timeout), state)
+
+  defp settle(_, {:error, %Error{} = err}, _, _, state), do: stop_on_bridge_failure(err, state)
+
+  defp settle(operation, response, measurements, {request, from}, state) do
+    case Dispatch.settle(request, from) do
+      :ok ->
+        result = interpret(operation, response)
+        Dispatch.completed(:cnode, Dispatch.result_outcome(result), measurements)
+        {:reply, result, state}
+
+      {:error, outcome} ->
+        # Nobody saw this result, yet the command may have changed the session.
+        Dispatch.completed(:cnode, outcome, measurements)
+        {:stop, {:shutdown, outcome}, state}
+    end
+  end
+
+  defp interpret({:execute, _}, {:ok, raw}), do: Parser.parse_backend_response(raw)
+
+  defp interpret({:execute, _}, other),
+    do: {:error, Error.exception(:cnode_error, inspect(other))}
+
+  defp interpret({:load_file, _}, :ok), do: :ok
+  defp interpret({:load_file, _}, {:ok, output}), do: parse_load_response(output)
+
+  # Semantic load failure (Maude warning/error text) — the session is still
+  # healthy, keep the worker.
+  defp interpret({:load_file, _}, {:error, output}), do: {:error, Error.from_output(output)}
+
   # A timeout or bridge-level failure leaves the bridge's Maude session in
   # an indeterminate state — Maude cannot cancel an in-flight computation,
   # and its eventual output would be misattributed to the next caller.
@@ -378,7 +378,7 @@ defmodule ExMaude.Backend.CNode do
       emit_telemetry(:timeout, %{timeout_ms: err.details.timeout_ms})
     end
 
-    emit_telemetry(:command_complete, %{success: false})
+    Dispatch.completed(:cnode, Dispatch.failure_outcome(err))
     {:stop, {:shutdown, {:bridge_failure, err.type}}, {:error, err}, state}
   end
 

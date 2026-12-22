@@ -7,13 +7,19 @@
 #     stuck in an unbounded rewrite)
 #   * `die ...` lines exit without a response (simulates a crashed
 #     interpreter: readers observe EOF)
+#   * `slow ...` lines answer after half a second
 #   * `quit` exits cleanly
+#   * FAKE_MAUDE_JOURNAL names a directory where every command is recorded in
+#     a file named after this process, before the command is handled
 #   * anything else is echoed back as a String result so tests can correlate
 #     each response with the exact command that produced it
 
 printf 'Maude> '
 
 while IFS= read -r line; do
+  if [ -n "$FAKE_MAUDE_JOURNAL" ]; then
+    printf '%s\n' "$line" >>"$FAKE_MAUDE_JOURNAL/$$"
+  fi
   case "$line" in
     quit*)
       exit 0
@@ -23,6 +29,10 @@ while IFS= read -r line; do
       # cleanup can then kill the complete fake without leaving a grandchild
       # holding the test runner's output descriptors open.
       kill -STOP "$$"
+      ;;
+    slow*)
+      sleep 0.5
+      printf 'result String: "echo:%s"\nMaude> ' "$line"
       ;;
     die*)
       exit 1

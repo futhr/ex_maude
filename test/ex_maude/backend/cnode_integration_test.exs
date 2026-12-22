@@ -38,6 +38,22 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
     assert {:ok, "3"} = CNode.execute(pid, "reduce in NAT : 1 + 2 .")
   end
 
+  describe "abandoned commands" do
+    test "a command that expired before the worker saw it leaves the session unchanged" do
+      {:ok, pid} = CNode.start_link([])
+      on_exit(fn -> if Process.alive?(pid), do: CNode.stop(pid) end)
+
+      :ok = :sys.suspend(pid)
+
+      assert {:error, %{type: :timeout}} =
+               CNode.execute(pid, "fmod EXPIRED-MARKER is endfm", timeout: 50)
+
+      :ok = :sys.resume(pid)
+      assert {:error, _} = CNode.execute(pid, "reduce in EXPIRED-MARKER : true")
+      assert {:ok, "2"} = CNode.execute(pid, "reduce in NAT : 1 + 1")
+    end
+  end
+
   describe "start_link/1" do
     test "returns only after the C-Node worker is connected" do
       assert {:ok, pid} = CNode.start_link([])

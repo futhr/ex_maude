@@ -247,6 +247,7 @@ defmodule ExMaude.MixProject do
       "bench.search_version": ["run bench/search_version.exs"],
       # Every backend available in the current VM
       "bench.backends": ["run bench/backends_bench.exs"],
+      "bench.nif_contention": ["run bench/nif_contention.exs"],
       # Start distribution so the C-Node backend can be included
       "bench.backends.all": ["cmd ./bin/bench_backends_all.sh"],
       "bench.all": ["bench", "bench.backends"],
@@ -279,7 +280,8 @@ defmodule ExMaude.MixProject do
           "cnode",
           "test/ex_maude/backend/nif_test.exs",
           "test/ex_maude/backend/nif_integration_test.exs",
-          "test/ex_maude/backend/nif_lifecycle_test.exs"
+          "test/ex_maude/backend/nif_lifecycle_test.exs",
+          "test/ex_maude/backend/dispatch_expiry_test.exs"
           | args
         ]
       )
