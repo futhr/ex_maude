@@ -4,6 +4,11 @@
 
 Keep Port as the default. Keep verification with evidence on its isolated Port path. First test whether queued NIF work can start after expiry and whether unrelated file I/O slows down. Fix deadline and cleanup ownership independently of any performance rewrite. Prototype asynchronous execution only if it improves a measured workload over Port while preserving the same outcomes and resource bounds.
 
+> **Outcome, 2026-12-22.** The expiry defect in section 1 was reproduced and
+> fixed, and cleanup ownership was repaired. The asynchronous design in
+> section 4 was not built because Port matched or beat the NIF in every measured
+> cell. See [section 6](#6-outcome). Sections 1 to 5 describe 0.5.2 as reviewed.
+
 This is a research proposal. No benchmark, scheduler trace, native test or solver run was performed for this review. A source observation identifies code that exists today. Each proposed experiment below names the outcome that would confirm or disprove the concern.
 
 ## 1. Where time is spent
@@ -120,6 +125,77 @@ Run the following scenario inside a disposable BEAM with `+SDio 1`. Observe it f
 Record the commit, build profile, CPU quota, OS/libc, OTP, Elixir, Rustler, Maude identity, pool configuration, scheduler counts and raw samples. Use [scheduler samples](https://www.erlang.org/doc/apps/runtime_tools/scheduler.html) with wall-time accounting enabled throughout each interval. Inspect dirty I/O separately. Use [microstate accounting](https://www.erlang.org/doc/apps/runtime_tools/msacc.html) for diagnosis. Run instrumented and uninstrumented trials separately. Keep real Maude semantics and fake transport timing in different reports.
 
 **Order of work.** Add deterministic expiry and retirement tests, repair ownership and deadline handling, then collect comparative measurements. Only pursue the asynchronous design if the evidence supports it. Re-run the existing `mix test.nif` suite and the Port verification campaigns after changes. Keep this note outside the published Hex contract until the behavior is implemented and verified.
+
+## 6. Outcome
+
+### Expiry
+
+The regression in section 5 confirmed the concern. With `+SDio 1`, a command
+whose caller had already received a timeout still reached the interpreter, and
+the next command ran in the changed session. Delaying the worker process instead
+of the scheduler showed the same defect in Port, where the follow-up also failed
+with `:busy`. C-Node used the same relative timeout. All three backends now share
+[Dispatch](../../lib/ex_maude/dispatch.ex), which records an absolute expiry
+before submission. The native side checks it again on entry, before the write and
+before accepting a response. The
+[expiry tests](../../test/ex_maude/backend/dispatch_expiry_test.exs) observe
+delivery through the fake interpreter's journal.
+
+Two consequences are visible to callers. Time spent queued behind another caller
+of the same worker now counts against `:timeout`. A worker whose caller dies
+during a command is replaced.
+
+### Ownership
+
+[process.rs](../../native/ex_maude_nif/src/process.rs) reserves one cleanup
+thread per interpreter before spawning its child. Stop, the destructor and the
+death of the owning worker only signal that thread. A flooded reader is woken
+through a cancellation channel. `ExMaude.Backend.NIF.drain/1` stops admission and
+waits for all cleanup. With the only dirty I/O scheduler held by a command with a
+60 second timeout, stopping the pool and draining took 6 ms.
+
+The BEAM ignores `SIGCHLD`. A blocking wait on a child therefore returns only when
+every child of the VM has exited, including its permanent port helper. The cleanup
+thread polls instead, and a child is signalled only while it is still running,
+because the kernel may already have released its PID.
+
+### Measurements
+
+`mix bench.nif_contention` on a 16-core arm64 Mac with OTP 29.0.4, Elixir 1.20.4,
+Maude from the repository and ten dirty I/O schedulers. One run of 2.5 seconds per
+cell on a machine in ordinary use, so treat small differences as noise.
+
+| Workload | Workers | Port cmd/s | NIF cmd/s | File read p50, Port / NIF | File read p99, Port / NIF |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short | 1 | 34,382 | 20,219 | 51 / 46 us | 83 / 119 us |
+| Short | 4 | 88,990 | 36,522 | 54 / 75 us | 89 / 186 us |
+| Short | 6 | 110,349 | 44,817 | 55 / 87 us | 104 / 204 us |
+| Short | 12 | 175,802 | 72,862 | 62 / 111 us | 144 / 239 us |
+| Long | 1 | 22.8 | 22.8 | 43 / 43 us | 113 / 146 us |
+| Long | 4 | 90.4 | 89.6 | 49 / 50 us | 99 / 91 us |
+| Long | 6 | 133.2 | 135.2 | 52 / 53 us | 111 / 131 us |
+| Long | 12 | 269.2 | 223.2 | 133 / 9,010 us | 564 / 41,830 us |
+
+Without Maude the file read took 41 us at p50 and 97 us at p99. Up to six workers
+the NIF does not disturb unrelated I/O much. Past ten concurrent long commands,
+median file reads became about 70 times slower than with Port. Module loading is
+affected too: with one scheduler occupied, loading an unrelated module waited
+1.3 seconds for the command to finish.
+
+Compared with 0.5.2, the new NIF had the same single-worker throughput and about
+5% less with six workers on short commands.
+
+### Not done
+
+- **Asynchronous NIF.** The precondition in section 4 was not met.
+- **On-halt callback.** It needs NIF 2.17, while the release artifacts target
+  2.15. Hosts drain explicitly. An abrupt halt can leave a stopped or busy
+  interpreter behind.
+- **Descendants of a wrapper executable.** Only the direct child is killed. A
+  descendant that keeps the output pipe open stays counted as pending cleanup.
+- **Distribution, memory growth and Linux.** The precompiled consumer and upgrade
+  experiments need release artifacts. No memory series was collected, and all
+  measurements are from macOS.
 
 ## Research basis
 

@@ -433,7 +433,7 @@ worker's backend. All three backends run Maude in a separate OS process.
 |---------|-----------|-------|
 | **Port** | Erlang Port over pipes | Default; no ExMaude native extension required |
 | **C-Node** | Erlang distribution to a C bridge | Requires `epmd` and the compiled bridge |
-| **NIF** | Rustler NIF driving subprocess pipes | Rust runs in-BEAM; a native crash can crash the VM |
+| **NIF** | Rustler NIF driving subprocess pipes | Rust runs in-BEAM; a native crash can crash the VM. Each running command occupies a dirty I/O scheduler shared with file operations |
 
 ## Development
 
@@ -463,6 +463,7 @@ toolchain used for each run.
 | `mix bench` | Parser performance |
 | `mix bench.backends` | Available backends after worker startup |
 | `mix bench.backends.all` | The same comparison with Erlang distribution enabled |
+| `mix bench.nif_contention` | Port and NIF throughput at equal worker counts, with unrelated file reads |
 | `mix bench.search_run` | Isolated bounded searches with same-session path retrieval |
 | `mix bench.search_cancellation` | Five startup and retirement samples |
 | `mix bench.search_paths` | Thirty decodes of a path returned by Maude |
