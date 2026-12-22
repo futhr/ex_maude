@@ -76,6 +76,7 @@ defmodule ExMaude.MixProject do
         "test.integration": :test,
         "test.cnode": :test,
         "test.nif": :test,
+        "test.stress": :test,
         "test.all": :test
       ]
     ]
@@ -232,6 +233,7 @@ defmodule ExMaude.MixProject do
       "test.network": ["test --include network"],
       "test.integration": ["test --include integration"],
       "test.nif": [&test_nif/1],
+      "test.stress": ["test --include stress test/ex_maude/backend/stress_test.exs"],
       "test.all": [
         "test --include network --include integration --include cnode --include nif"
       ],
@@ -281,7 +283,8 @@ defmodule ExMaude.MixProject do
           "test/ex_maude/backend/nif_test.exs",
           "test/ex_maude/backend/nif_integration_test.exs",
           "test/ex_maude/backend/nif_lifecycle_test.exs",
-          "test/ex_maude/backend/dispatch_expiry_test.exs"
+          "test/ex_maude/backend/dispatch_expiry_test.exs",
+          "test/ex_maude/pool_shutdown_test.exs"
           | args
         ]
       )

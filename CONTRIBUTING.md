@@ -29,6 +29,23 @@ mix maude.install                    # Install Maude
 mix test --include integration       # Run all tests including integration
 ```
 
+## Running Stress Tests
+
+`mix test.stress` runs a randomized workload against every backend that is
+built, each in its own VM, with a fake interpreter that records what it
+receives. Callers are killed, time out and crash their interpreter while workers
+are killed and suspended. The run fails if an interpreter received a command
+that its caller was told had not run, if a command ran twice, if a session was
+reused after an unseen result, or if a process or thread was left behind.
+
+```bash
+mix test.stress                      # Two seconds per phase
+STRESS_SECONDS=10 mix test.stress    # Longer phases
+mix test.stress --seed 7             # Repeat a workload
+```
+
+Run it after changing a backend, the pool or `lib/ex_maude/dispatch.ex`.
+
 ## Code Quality
 
 Before submitting a PR, ensure:

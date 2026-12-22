@@ -443,6 +443,7 @@ mix test
 mix test --include integration  # Requires Maude
 mix test.nif                    # Requires the Rust backend
 mix test.cnode                  # Starts Erlang distribution for the C bridge
+mix test.stress                 # Randomized stress runs for every built backend
 mix check --no-retry            # Run the full set of project checks
 mix docs
 ```

@@ -11,6 +11,9 @@
 #
 # NIF tests require the Rustler NIF to be compiled.
 # Run `mix test.nif` to run NIF tests.
+#
+# Stress tests run randomized workloads in separate VMs.
+# Run `mix test.stress` to run them for every backend that is built.
 
 # Benchmark regressions spawn a dev Mix process; mix check runs them separately.
 
@@ -24,4 +27,4 @@ Enum.each(modules, &Code.ensure_loaded!/1)
 # Integration remains opt-in even when Maude happens to be installed on the
 # developer's machine. `mix test --include integration` enables it; MaudeCase
 # requires a working executable for tests that declare Maude availability.
-ExUnit.start(exclude: [:integration, :network, :cnode, :nif, :benchmark])
+ExUnit.start(exclude: [:integration, :network, :cnode, :nif, :benchmark, :stress])
