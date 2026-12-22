@@ -8,6 +8,11 @@ Keep Port as the default. Keep verification with evidence on its isolated Port p
 > fixed, and cleanup ownership was repaired. The asynchronous design in
 > section 4 was not built because Port matched or beat the NIF in every measured
 > cell. See [section 6](#6-outcome). Sections 1 to 5 describe 0.5.2 as reviewed.
+>
+> **Second pass, 2026-12-23.** A randomized stress test found that the first
+> pass had left "confirm retirement before restoring capacity" undone, and that
+> busy Port and C-Node interpreters outlived an orderly shutdown. Both are fixed;
+> see [the stress test](#stress-test).
 
 This is a research proposal. No benchmark, scheduler trace, native test or solver run was performed for this review. A source observation identifies code that exists today. Each proposed experiment below names the outcome that would confirm or disprove the concern.
 
@@ -145,6 +150,10 @@ Two consequences are visible to callers. Time spent queued behind another caller
 of the same worker now counts against `:timeout`. A worker whose caller dies
 during a command is replaced.
 
+A worker accepts a result up to half a second past the expiry, and a caller
+waits a full second. The gap keeps an accepted reply from crossing the caller
+giving up. A result that comes later is reported to the caller as a timeout.
+
 ### Ownership
 
 [process.rs](../../native/ex_maude_nif/src/process.rs) reserves one cleanup
@@ -185,12 +194,101 @@ affected too: with one scheduler occupied, loading an unrelated module waited
 Compared with 0.5.2, the new NIF had the same single-worker throughput and about
 5% less with six workers on short commands.
 
+### Stress test
+
+[The stress test](../../test/ex_maude/backend/stress_test.exs) runs each backend
+in its own VM. Twelve clients share four workers and two overflow workers. They
+mix ordinary commands with timeouts that race the response, callers killed
+during a command, expired deadlines, interpreter crashes and oversized output. A
+second phase also kills and suspends workers, and once leaves a command queued
+on a suspended worker until its caller has given up. The fake interpreter records
+every command it receives, and the run is judged against that record.
+
+The first run, against the code of the first pass, found no command delivered
+against its caller's knowledge and no leaked thread. It found three other
+problems. The figures are from six seconds per phase with one seed on the machine
+described above, for ordinary commands with a five second timeout.
+
+| Before the second pass | Port | NIF | C-Node |
+| --- | ---: | ---: | ---: |
+| Ordinary commands that failed because of another caller | 609 of 2,166 | 56 of 1,021 | 39 of 490 |
+| Latency p99 without injected worker faults | 43 ms | 3,011 ms | 6,001 ms |
+| Interpreters still running after the run | 0 | 0 | 13 |
+
+**Capacity was restored before retirement.** A worker that replied with a
+failure was checked in while it was still stopping, and the pool handed it to
+the next caller, who then failed with `:noproc` or the previous caller's exit
+reason. A retiring worker now marks its last reply, and the caller returns only
+after the worker has exited. A dead worker is not checked in. The pool also
+re-pools a worker the moment its caller dies, before the worker has noticed. The
+next caller's command is then never admitted, so
+[Maude](../../lib/ex_maude/maude.ex) runs it on another worker. It does so only
+for exits that prove non-admission, on up to five workers, and inside the wait
+for a worker that a single attempt has. A killed or crashed worker proves nothing
+and is not retried.
+
+**A dead caller held its worker until the deadline.** The NIF worker sat in
+the native call and the C-Node worker waited for its bridge. The native call now
+watches the caller as well as the owner, and the C-Node worker monitors the
+caller while it waits. Port already did.
+
+**A killed C-Node worker left its bridge and interpreter running.** The worker
+did not trap exits, so a supervisor shutdown skipped its cleanup as well. It now
+traps exits, a guard signals the bridge when the worker is killed, and a worker
+that is waiting for its bridge still honors a shutdown.
+
+| After the second pass | Port | NIF | C-Node |
+| --- | ---: | ---: | ---: |
+| Ordinary commands that failed because of another caller | 0 of 1,371 | 0 of 1,283 | 0 of 777 |
+| Latency p99 without injected worker faults | 80 ms | 116 ms | 186 ms |
+| Interpreters still running after the run | 0 | 0 | 0 |
+
+The remaining failures of ordinary commands, up to three per run, are commands
+whose worker the test had killed. Port completed 1,370 ordinary commands against
+1,557 before, and its median rose from 21 to 32 ms, because a failed caller now
+waits for its worker to stop. The NIF completed 1,280 against 965 and C-Node 777
+against 451, because a dead caller no longer holds a worker. With three attempts
+instead of five, one ordinary command in about 1,300 still met three retiring
+workers in a row.
+
+**The test was itself tested.** With admission and settlement checks removed,
+the Port and C-Node runs report a reused session. The NIF run stays clean, because
+the native check on entry refuses the command independently. Retrying after a
+killed worker is reported as a command delivered twice. Not killing the Port
+interpreter is reported as surviving interpreters. The first version of the test
+missed the first of these, because no stall in it outlasted a caller's patience.
+
+### Shutdown
+
+Poolboy signals its worker supervisor and exits without waiting. A VM that is
+stopping can then halt before the workers have run their cleanup. An idle
+interpreter ends when its input closes. One that is busy with a command does not
+read its input. With four workers each busy with a command that never ends and
+the pool in an application's supervision tree, `System.stop/1` left all four Port
+interpreters and all four C-Node interpreters running in each of three runs. The
+NIF left none.
+
+[Pool.Owner](../../lib/ex_maude/pool/owner.ex) now owns the pool. On shutdown it
+stops the pool and returns once the pool, its supervisor and every worker are
+gone. The same probe then leaves no interpreter for any backend, and it runs as
+[a test](../../test/ex_maude/pool_shutdown_test.exs).
+
+`System.halt/1` skips all of this. All four busy Port interpreters and all four
+NIF interpreters survived it. A C-Node bridge notices the lost connection only
+between commands: with a three second command timeout all four interpreters were
+running 1.5 seconds after the halt and none after 7 seconds.
+
 ### Not done
 
 - **Asynchronous NIF.** The precondition in section 4 was not met.
 - **On-halt callback.** It needs NIF 2.17, while the release artifacts target
   2.15. Hosts drain explicitly. An abrupt halt can leave a stopped or busy
   interpreter behind.
+- **Abrupt halt on Port and C-Node.** A busy Port interpreter has no process
+  that could end it once the VM is gone. The C bridge could watch its connection
+  during a command instead of between commands.
+- **Real Maude under stress.** The stress test drives a fake interpreter, which
+  makes delivery observable. It says nothing about Maude's own behavior.
 - **Descendants of a wrapper executable.** Only the direct child is killed. A
   descendant that keeps the output pipe open stays counted as pending cleanup.
 - **Distribution, memory growth and Linux.** The precompiled consumer and upgrade
