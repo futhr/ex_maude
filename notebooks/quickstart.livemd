@@ -15,7 +15,7 @@ if File.regular?(Path.join(app_root, "mix.exs")) and
 else
   # The Hex package needs Maude on PATH or in MAUDE_PATH.
   Mix.install(
-    [{:ex_maude, "~> 0.5.2"}],
+    [{:ex_maude, "~> 0.5.3"}],
     config: [ex_maude: [use_pty: false]]
   )
 end

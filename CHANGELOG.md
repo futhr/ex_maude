@@ -5,6 +5,27 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.5.3](https://github.com/futhr/ex_maude/compare/v0.5.2...v0.5.3) (2026-12-23)
+
+
+
+
+### Bug Fixes:
+
+* backends: enforce deadlines and confirm delivery before session reuse by futhr
+
+* pool: finish shutdown when an overflow worker is still starting by futhr
+
+* build: build the native helpers with plain make by futhr
+
+* port: queue commands that arrive during a command by futhr
+
+* backends: end interpreters and their descendants when the VM goes away by futhr
+
+* backends: confirm retirement before restoring pool capacity by futhr
+
+* backends: never run commands whose caller has given up by futhr
+
 ## [v0.5.2](https://github.com/futhr/ex_maude/compare/v0.5.1...v0.5.2) (2026-12-14)
 
 
