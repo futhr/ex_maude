@@ -66,14 +66,16 @@ defmodule ExMaude.RealMaudeShutdownTest do
   defp end_while_busy(backend, maude, state, dir, {exit, status}) do
     journal = Path.join(dir, to_string(exit))
     File.mkdir_p!(journal)
+    File.chmod!(journal, 0o700)
+
+    # Parallel distributed VMs must not race to create the same Erlang cookie.
+    env = [{"HOME", journal}, {"ERL_CRASH_DUMP", "/dev/null"}]
 
     name = "real_#{System.pid()}_#{System.unique_integer([:positive])}"
     # Exercise an explicit node host even on machines with a different OS name.
     distribution = if backend == "cnode", do: [sname: "#{name}@localhost"], else: []
 
-    opts =
-      [erl: "+SDio 10", env: [{"ERL_CRASH_DUMP", "/dev/null"}], status: status, watchdog: 90] ++
-        distribution
+    opts = [erl: "+SDio 10", env: env, status: status, watchdog: 90] ++ distribution
 
     args = [backend, maude, @states, journal, state, to_string(exit)]
     {exit, DisposableVM.run("real_maude_probe.exs", args, opts)}
