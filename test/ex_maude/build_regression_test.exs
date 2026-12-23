@@ -8,6 +8,17 @@ defmodule ExMaude.BuildRegressionTest do
   @guard_sources ~w(maude_guard.c maude_child.h)
   @no_c_toolchain is_nil(System.find_executable("cc")) or is_nil(System.find_executable("make"))
 
+  test "installation examples use the current package version" do
+    version = Mix.Project.config()[:version]
+    root = Path.dirname(@project_file)
+    notebooks = Path.wildcard(Path.join(root, "notebooks/*.livemd"))
+
+    for file <- [Path.join(root, "README.md") | notebooks] do
+      assert File.read!(file) =~ ~s({:ex_maude, "~> #{version}"}),
+             "Update the ExMaude requirement in #{Path.relative_to_cwd(file)}"
+    end
+  end
+
   # A copy of c_src with the real guard and an empty bridge.
   defp copy_sources(dir) do
     source_dir = Path.join(dir, "c_src")

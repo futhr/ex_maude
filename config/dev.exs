@@ -10,4 +10,4 @@ config :git_ops,
   repository_url: "https://github.com/futhr/ex_maude",
   version_tag_prefix: "v",
   manage_mix_version?: true,
-  manage_readme_version: "README.md"
+  manage_readme_version: ["README.md" | Path.wildcard("notebooks/*.livemd")]

@@ -5,21 +5,17 @@
 ```elixir
 app_root = Path.expand("..", __DIR__)
 
-if File.exists?(Path.join(app_root, "mix.exs")) do
-  # Running from a clone of the repository: use the local checkout,
-  # which bundles the Maude interpreter under priv/.
+if File.regular?(Path.join(app_root, "mix.exs")) and
+     File.regular?(Path.join(app_root, "mix.lock")) do
   Mix.install(
-    [{:ex_maude, path: app_root, env: :dev}],
-    config_path: :ex_maude,
+    [{:ex_maude, path: app_root}],
     lockfile: :ex_maude,
     config: [ex_maude: [use_pty: false]]
   )
 else
-  # Running standalone (e.g. via the "Run in Livebook" badge): use the
-  # released package. This needs a `maude` binary on your PATH, or the
-  # MAUDE_PATH env var set — see https://github.com/futhr/ex_maude#installation
+  # The Hex package needs Maude on PATH or in MAUDE_PATH.
   Mix.install(
-    [{:ex_maude, "~> 0.4"}],
+    [{:ex_maude, "~> 0.5.2"}],
     config: [ex_maude: [use_pty: false]]
   )
 end
@@ -30,24 +26,20 @@ end
 
 ## Two Kinds of Computation
 
-Everything in Maude is **term rewriting**: take an expression, find a part that matches a pattern, replace it. But Maude draws a sharp line between two kinds of rewrite laws, and the whole system rests on that distinction:
+Equations simplify a term. Rules describe transitions between states.
 
 | | Equations (`eq`) | Rules (`rl`) |
 |---|---|---|
 | Meaning | "these are *equal*" | "this state *can become* that state" |
-| Determinism | must always lead to the same answer | may offer several choices |
+| Choices | a convergent theory gives a unique normal form | several transitions may apply |
 | Models | functions, simplification | state machines, protocols, concurrency |
 | Applied by | `reduce` | `rewrite` and `search` |
 
-Equations compute *functions*: `2 + 3` is simply equal to `5`, and the order of simplification never changes the answer. Rules describe *transitions*: a traffic light **can** go from green to yellow — that is an event, not an equality, and a system with several applicable rules has several possible futures.
-
-This gives you three operations:
+For example, `2 + 3` and `5` denote the same number. A traffic light changing from green to yellow is a transition. The operation you choose determines which changes Maude explores.
 
 * `reduce` — apply equations until nothing changes (the **normal form**)
 * `rewrite` — apply rules (and equations), following *one* possible path
 * `search` — find matching states within the search bounds
-
-`search` is what turns Maude from a calculator into a verification tool, and it's where this notebook is headed.
 
 ## Reading Maude Syntax
 
@@ -100,13 +92,11 @@ Three steps take the light all the way around the cycle, back to `red`:
 ExMaude.rewrite("TRAFFIC-LIGHT", "red", max_rewrites: 3)
 ```
 
-Note what `rewrite` gives you: **one** particular execution. This system happens to be deterministic (one rule per state), but in general `rewrite` just picks a path. To reason about *all* paths, you need `search`.
+This model has one transition from each color. When several rules apply, `rewrite` follows a single execution.
 
-## Exploring Every Path: Search
+## Searching reachable states
 
-`search` performs a breadth-first exploration of the state space: starting from an initial term, it applies rules in every possible way and collects the states that match a pattern.
-
-The pattern `L:Light` means "any term of sort `Light`, bound to the variable `L`" — so this finds every reachable state:
+`search` explores reachable states breadth-first within the specified bounds. Several paths can reach the same state. The pattern `L:Light` binds `L` to a term of sort `Light`.
 
 ```elixir
 ExMaude.search("TRAFFIC-LIGHT", "red", "L:Light", max_solutions: 10, max_depth: 5)

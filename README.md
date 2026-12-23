@@ -39,8 +39,8 @@ def deps do
 end
 ```
 
-Then install the Maude binary (the hex package ships only MIT-licensed
-Elixir/Rust/C sources — Maude itself is GPL-licensed and installed separately):
+The Hex package includes the bindings and models. Install Maude separately
+or configure an existing executable.
 
 ```bash
 mix deps.get
@@ -125,7 +125,7 @@ config :ex_maude,
 | `timeout` | `integer()` | `5000` | Default command timeout in ms |
 | `max_response_bytes` | `integer()` | `16777216` | Maximum response bytes accepted before the worker is replaced |
 | `use_pty` | `boolean()` | `false` | Wrap Maude in a PTY instead of pipes with `-interactive` |
-| `guard` | `true \| false \| :required` | `true` | Start Maude behind `maude_guard`, which ends it when the VM goes away. `:required` refuses to start a worker without it |
+| `guard` | `true \| false \| :required` | `true` | Use `maude_guard` for Port and NIF workers. `:required` fails startup if the helper is unavailable |
 | `preload_modules` | `[Path.t()]` | `[]` | Modules loaded by every worker at startup |
 | `telemetry_include_commands` | `boolean()` | `false` | Include truncated Maude commands in server telemetry; opt in only when commands contain no secrets |
 
@@ -361,14 +361,19 @@ retain their stated units.
 | `[:ex_maude, :command, :start]` | Command execution started |
 | `[:ex_maude, :command, :stop]` | Command execution completed |
 | `[:ex_maude, :command, :exception]` | Command raised an exception |
-| `[:ex_maude, :server, :command_start]` | Backend command started |
-| `[:ex_maude, :server, :command_complete]` | Backend command completed |
+| `[:ex_maude, :server, :start]` | Interpreter ready, including replacements |
+| `[:ex_maude, :server, :command_start]` | Worker preparing to send a command |
+| `[:ex_maude, :server, :command_complete]` | Worker completed or refused a command |
+| `[:ex_maude, :server, :timeout]` | Worker retiring after a command timeout |
+| `[:ex_maude, :server, :crash]` | Interpreter or bridge exited unexpectedly |
+| `[:ex_maude, :server, :cleanup]` | NIF cleanup finished or remains pending |
 | `[:ex_maude, :pool, :checkout, :start]` | Pool checkout started |
 | `[:ex_maude, :pool, :checkout, :stop]` | Pool checkout completed |
 | `[:ex_maude, :iot, :detect_conflicts, :start]` | IoT conflict detection started |
 | `[:ex_maude, :iot, :detect_conflicts, :stop]` | IoT conflict detection completed |
 | `[:ex_maude, :ai, :detect_conflicts, :start]` | AI conflict detection started |
 | `[:ex_maude, :ai, :detect_conflicts, :stop]` | AI conflict detection completed |
+| `[:ex_maude, :verification, :search_run, :stop]` | Isolated search finished or failed during setup |
 
 ### Measurements
 
@@ -377,12 +382,16 @@ retain their stated units.
 - `rule_count` - Number of rules (IoT and AI events)
 - `conflict_count` - Conflicts detected (IoT and AI events)
 - `command_bytes` - UTF-8 byte size of a backend command
+- `queue_time` - Time before execution, including the NIF scheduler wait when applicable
+- `response_size` - Response bytes when available
 
 ### Metadata
 
 - `operation` - Command type (`:reduce`, `:rewrite`, `:search`, `:execute`, `:parse`, `:load_file`, `:ensure_file_loaded`, `:load_module`)
 - `module` - Maude module name
 - `result` - `:ok` or `:error`
+- `guarded` - Whether the guard or bridge manages the process group
+- `outcome` - Worker completion or cleanup outcome
 - `template` - Conflict-detection template in use (`:iot_rules` or `:ai_rules`)
 
 Raw command text is absent by default because Maude terms may contain
@@ -498,6 +507,9 @@ toolchain used for each run.
 | `mix bench.search_run` | Isolated bounded searches with same-session path retrieval |
 | `mix bench.search_cancellation` | Five startup and retirement samples |
 | `mix bench.search_paths` | Thirty decodes of a path returned by Maude |
+| `mix bench.search_echo` | Thirty matches against an actual Maude command echo |
+| `mix bench.search_budget` | Thirty deadline calculations after a real search preflight |
+| `mix bench.search_snapshot` | Five independent snapshot creation and cleanup runs |
 | `mix bench.search_version` | Thirty version decodes, excluding executable startup |
 
 ## Interactive Notebooks

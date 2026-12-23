@@ -5,21 +5,17 @@
 ```elixir
 app_root = Path.expand("..", __DIR__)
 
-if File.exists?(Path.join(app_root, "mix.exs")) do
-  # Running from a clone of the repository: use the local checkout,
-  # which bundles the Maude interpreter under priv/.
+if File.regular?(Path.join(app_root, "mix.exs")) and
+     File.regular?(Path.join(app_root, "mix.lock")) do
   Mix.install(
-    [{:ex_maude, path: app_root, env: :dev}],
-    config_path: :ex_maude,
+    [{:ex_maude, path: app_root}],
     lockfile: :ex_maude,
     config: [ex_maude: [use_pty: false]]
   )
 else
-  # Running standalone (e.g. via the "Run in Livebook" badge): use the
-  # released package. This needs a `maude` binary on your PATH, or the
-  # MAUDE_PATH env var set — see https://github.com/futhr/ex_maude#installation
+  # The Hex package needs Maude on PATH or in MAUDE_PATH.
   Mix.install(
-    [{:ex_maude, "~> 0.4"}],
+    [{:ex_maude, "~> 0.5.2"}],
     config: [ex_maude: [use_pty: false]]
   )
 end
@@ -34,7 +30,7 @@ end
 
 This notebook covers the basic ExMaude API. The [Term Rewriting](rewriting.livemd) notebook then builds up the Maude concepts step by step, and [Advanced Usage](advanced.livemd) applies them to real rule-conflict detection.
 
-> **Running this notebook** — the easiest path is to open it from a clone of the [ex_maude repository](https://github.com/futhr/ex_maude), where the Maude interpreter is bundled and nothing else needs installing. Opened standalone (for example via the *Run in Livebook* badge), the setup cell falls back to the released package, which needs a `maude` binary on your `PATH` — see the [installation guide](https://github.com/futhr/ex_maude#installation).
+In a checkout, the setup cell uses the local ExMaude code and the bundled interpreter on macOS (Apple Silicon and Intel) and Linux (x86-64). Opened standalone, the notebook installs ExMaude from Hex. Provide `maude` on `PATH` or set `MAUDE_PATH` to the executable. See the [installation guide](https://github.com/futhr/ex_maude#installation).
 
 ## Your First Reduction
 

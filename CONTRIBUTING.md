@@ -100,8 +100,9 @@ Releases are managed by maintainers using git_ops:
 
 1. Complete changes on `main` and pass `mix check --no-retry`.
 2. Run `mix release` (alias for `mix git_ops.release`) to generate the changelog
-   and version updates. Answer no to the commit-and-tag prompt while validating
-   the release. Do not hand-edit the generated changelog.
+   and update the version in `mix.exs`, the README and every Livebook. Answer
+   no to the commit-and-tag prompt while validating the release. Do not hand-edit
+   the generated changelog.
 3. Review the generated diff, rerun the complete gate and commit the release
    updates on `main` with the generated release commit subject.
 4. Push only `main` and wait for CI to pass on that exact release commit.
@@ -134,9 +135,7 @@ The `v*` tag drives a two-stage pipeline:
    release artifacts at publish time, or consumers could not verify their
    downloaded NIF binaries.
 
-## Questions?
-
-Open an issue for questions or discussions.
+### Release checks
 
 The complete `mix check --no-retry` gate includes Rust tests and RustSec advisory
 checks. Without `--no-retry`, ex_check may run only the tools that failed on the

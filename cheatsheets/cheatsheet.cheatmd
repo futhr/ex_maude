@@ -102,6 +102,8 @@ config :ex_maude,
   pool_size: 4,
   pool_max_overflow: 2,
   timeout: 5_000,        # default command timeout (ms)
+  guard: true,           # true, false or :required (Port and NIF)
+  max_response_bytes: 16_777_216,
   use_pty: false,        # Port backend: PTY wrapper opt-in
   preload_modules: []
 ```
@@ -111,8 +113,8 @@ starts no processes automatically.
 
 ### Backends
 
-All three run Maude as a separate OS process — a Maude crash never takes
-down the BEAM.
+All three run Maude in a separate process. The NIF runs inside the BEAM,
+so a native library crash can terminate the VM.
 
 | Backend  | Transport                  | Requirement |
 | -------- | -------------------------- | ----------- |
@@ -120,8 +122,9 @@ down the BEAM.
 | `:cnode` | Distribution + C bridge    | compiled bridge and distributed node |
 | `:nif`   | Rustler-managed subprocess | supported NIF binary or Rust toolchain |
 
-Measure the available backends with `mix bench.backends`; transport alone does
-not determine application latency.
+Use `guard: :required` to require process-group cleanup for Port and NIF.
+The C-Node bridge provides its own cleanup. See `ExMaude.Guard` for platform
+limits. Compare transports with `mix bench.backends`.
 
 ### Timeout semantics
 
@@ -205,10 +208,11 @@ jurisdictions, authority levels, and approval gates.
 [:ex_maude, :pool,     :checkout, :start | :stop]
 [:ex_maude, :iot,      :detect_conflicts, :start | :stop]
 [:ex_maude, :ai,       :detect_conflicts, :start | :stop]
+[:ex_maude, :verification, :search_run, :stop]
 ```
 
-A `:server :timeout` event means that worker stopped and the pool is
-starting a replacement (expect a follow-up `:server :start`).
+A `:server :timeout` event signals worker retirement. A request that expires
+before dispatch reports `:dispatch_expired` and leaves the worker available.
 
 ### Errors
 

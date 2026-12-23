@@ -5,21 +5,17 @@
 ```elixir
 app_root = Path.expand("..", __DIR__)
 
-if File.exists?(Path.join(app_root, "mix.exs")) do
-  # Running from a clone of the repository: use the local checkout,
-  # which bundles the Maude interpreter under priv/.
+if File.regular?(Path.join(app_root, "mix.exs")) and
+     File.regular?(Path.join(app_root, "mix.lock")) do
   Mix.install(
-    [{:ex_maude, path: app_root, env: :dev}],
-    config_path: :ex_maude,
+    [{:ex_maude, path: app_root}],
     lockfile: :ex_maude,
     config: [ex_maude: [use_pty: false]]
   )
 else
-  # Running standalone (e.g. via the "Run in Livebook" badge): use the
-  # released package. This needs a `maude` binary on your PATH, or the
-  # MAUDE_PATH env var set — see https://github.com/futhr/ex_maude#installation
+  # The Hex package needs Maude on PATH or in MAUDE_PATH.
   Mix.install(
-    [{:ex_maude, "~> 0.4"}],
+    [{:ex_maude, "~> 0.5.2"}],
     config: [ex_maude: [use_pty: false]]
   )
 end
@@ -204,7 +200,7 @@ ExMaude runs a pool of persistent Maude OS processes. Each call checks out a wor
 ExMaude.Pool.status()
 ```
 
-For concurrent workloads, cap the concurrency at the pool size. Uncapped `Task.async` floods the pool and forces it to spawn overflow workers — each a fresh Maude process, which costs far more than waiting for a free worker (the [Benchmarks](benchmarks.livemd) notebook measures this):
+Start with concurrency capped at the pool size. Additional requests may wait or start overflow workers. The [Benchmarks](benchmarks.livemd) notebook compares these costs.
 
 ```elixir
 pool_size = ExMaude.Pool.status().size
@@ -216,6 +212,15 @@ pool_size = ExMaude.Pool.status().size
 )
 |> Enum.map(fn {:ok, result} -> result end)
 ```
+
+A command's `:timeout` starts at worker submission. Use `:deadline_ms` to include pool checkout. Each caller computes the deadline on its own VM.
+
+```elixir
+deadline = System.monotonic_time(:millisecond) + 2_000
+ExMaude.reduce("NAT", "100 + 200", deadline_ms: deadline)
+```
+
+A timeout with `details: %{dispatched: false}` means the request expired before dispatch. Other timeouts can follow a change to the session. Avoid retrying commands with side effects.
 
 ## Telemetry
 
