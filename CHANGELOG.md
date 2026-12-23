@@ -35,8 +35,6 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 * ci: install mutation toolchain and recover tagged publishing by futhr
 
-## Unreleased
-
 ### Changed
 
 - Refresh Elixir dependency locks, update the native Rustler crate to 0.39, and refresh pinned CI actions and audit tools.

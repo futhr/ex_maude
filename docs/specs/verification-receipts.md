@@ -1,21 +1,24 @@
 # Verification receipts
 
-Version: 0.1.0-target. The bundled IoT Port profile now has additive receipt
-functions; the wider profile and attestation requirements below remain a target.
+## Implemented profile
 
-Implemented entry points: `ExMaude.IoT.detect_conflicts_with_receipt/2`,
-`verify_safety_with_receipt/3`, and `verify_liveness_with_receipt/3`. The
-`bundled-iot-v1` profile uses a fresh Port worker and private snapshots of the
-bundled model, executable, and adjacent prelude. It does not use a pool, accept
-custom Maude imports, sign receipts, store private witnesses, or provide a
-positive unbounded proof profile. `:bounded_complete` is a bounded command
-completion only. A completed no-finding search does not establish safety or
-liveness. Callers may pass `:assumptions`, which are labeled as caller
-assertions; the execution observations are separate.
+The `bundled-iot-v1` profile uses receipt schema `0.1.0`. Call
+`ExMaude.IoT.detect_conflicts_with_receipt/2`, `verify_safety_with_receipt/3`
+or `verify_liveness_with_receipt/3` to record one run. The original APIs keep
+their return types.
 
-## Purpose
+Each run starts a fresh Port worker with private snapshots of the bundled
+model, executable and adjacent prelude. The receipt separates the caller's
+`:assumptions` from execution observations. `:bounded_complete` means the
+requested command finished. An empty search result cannot establish safety
+or liveness beyond the search bounds.
 
-A receipt identifies which question was executed against which exact model and what evidence came back. It is not an authorization token or a certificate of physical safety. Existing high-level return types remain available; adoption of a new API requires an explicit versioned implementation.
+## Scope of the contract
+
+The requirements below also cover possible future profiles. The bundled
+profile accepts `:timeout` and has no pool queue. It does not support custom
+imports, shared workers, signed receipts, private witness storage or
+unbounded proofs.
 
 ## Fields
 

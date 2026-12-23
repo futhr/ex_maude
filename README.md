@@ -446,6 +446,10 @@ worker's backend. All three backends run Maude in a separate OS process.
 | **C-Node** | Erlang distribution to a C bridge | Requires `epmd` and the compiled bridge |
 | **NIF** | Rustler NIF driving subprocess pipes | Shares dirty I/O schedulers with file operations. A native crash can terminate the VM |
 
+Hex packages download a precompiled NIF for supported targets. A checkout
+builds the NIF from source when `EX_MAUDE_BUILD=1` is set at compile time.
+The repository's `mise.toml` sets this flag. Install Rust to build locally.
+
 ### Deadlines and shutdown
 
 A command's `:timeout` includes time queued at a worker. To include pool

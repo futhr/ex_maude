@@ -23,11 +23,16 @@ defmodule ExMaude.Backend.NIF do
 
   ## Installation
 
-  Hex packages include checksums for precompiled libraries. To build from a
-  source checkout, install Rust and run one of these commands.
+  Hex packages include checksums for precompiled libraries. To compile
+  the NIF in an ExMaude checkout, install Rust and force a rebuild.
 
-      EX_MAUDE_BUILD=1 mix compile --force        # in this project
-      EX_MAUDE_BUILD=1 mix deps.compile ex_maude  # as a dependency
+      EX_MAUDE_BUILD=1 mix compile --force
+
+  To build from source in a consuming project, add the optional dependency
+  `{:rustler, "~> 0.38", optional: true}` to that project before compiling.
+
+      mix deps.get
+      EX_MAUDE_BUILD=1 mix deps.compile ex_maude --force
 
   Select the backend before starting a pool.
 

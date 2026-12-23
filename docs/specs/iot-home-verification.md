@@ -1,11 +1,11 @@
 # IoT verification scope and evidence contract
 
-Version: 0.2.0-target. Existing APIs remain unchanged. Additive bundled-model
-receipt functions are implemented; positive proof profiles remain a target.
-
 ## Current behavior
 
-The baseline is the source at `ec7adfb4d59231e475dbbe735d0eb29b76c0d0fb`, particularly `lib/ex_maude/iot.ex` and `priv/maude/iot-rules.maude`.
+[ExMaude.IoT](../../lib/ex_maude/iot.ex) implements the operations below
+using the [bundled model](../../priv/maude/iot-rules.maude). Each operation
+also has a `*_with_receipt` variant that records the model, inputs and bounds.
+Both forms support the same conclusions.
 
 | Operation | Supported interpretation | Not established |
 | --- | --- | --- |

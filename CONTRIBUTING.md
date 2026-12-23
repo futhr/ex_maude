@@ -1,13 +1,10 @@
 # Contributing to ExMaude
 
-Thank you for your interest in contributing to ExMaude!
-
 ## Getting Started
 
-1. Fork the repository
-2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/ex_maude.git`
-3. Install dependencies: `mix setup`
-4. Create a feature branch: `git checkout -b feature/amazing-feature`
+From a checkout, install the Elixir and Erlang versions in `.tool-versions`.
+Run `mix setup` to fetch and compile dependencies. Install Rust for local NIF
+builds and a C compiler and Make for the interpreter guard and C-Node bridge.
 
 ## Development
 
@@ -22,11 +19,14 @@ mix bench          # Run benchmarks
 
 ## Running Integration Tests
 
-Integration tests require Maude to be installed:
+The checkout includes Maude for macOS on Intel and Apple Silicon and Linux
+on x86-64. On other platforms, set `MAUDE_PATH` to a compatible executable.
+See the [installation guide](README.md#installation) for the search order.
 
 ```bash
-mix maude.install                    # Install Maude
-mix test --include integration       # Run all tests including integration
+mix test --include integration       # Default suite plus Maude integration
+mix test.nif                         # Rebuild and test the Rust backend
+mix test.cnode                       # Run the bridge tests with distribution
 ```
 
 ## Running Stress Tests
