@@ -5,6 +5,9 @@
 #   * prints the `Maude> ` prompt immediately and after every command
 #   * `hang ...` lines produce no response (simulates a wedged interpreter
 #     stuck in an unbounded rewrite)
+#   * `brood ...` lines start a child of their own and then produce no
+#     response, like `hang`. With a journal, the child's process id is written
+#     to the journal file's name followed by `.brood`
 #   * `die ...` lines exit without a response (simulates a crashed
 #     interpreter: readers observe EOF)
 #   * `slow ...` lines answer after half a second
@@ -36,6 +39,14 @@ while IFS= read -r line; do
       # Stop this process itself instead of spawning `sleep`: backend timeout
       # cleanup can then kill the complete fake without leaving a grandchild
       # holding the test runner's output descriptors open.
+      kill -STOP "$$"
+      ;;
+    brood*)
+      # A descendant that only ending the whole process group removes.
+      sleep 600 &
+      if [ -n "$journal" ]; then
+        printf '%s\n' "$!" >"$journal.brood"
+      fi
       kill -STOP "$$"
       ;;
     slow*)

@@ -1,6 +1,8 @@
 defmodule ExMaude.Subprocess do
   @moduledoc false
 
+  alias ExMaude.Guard
+
   @doc false
   @spec run(Path.t(), [String.t()], pos_integer(), pos_integer()) ::
           {:ok, String.t(), non_neg_integer()} | {:error, term()}
@@ -49,20 +51,29 @@ defmodule ExMaude.Subprocess do
   end
 
   defp collect_owned(executable, args, deadline, max_bytes, owner_ref) do
-    port =
-      Port.open({:spawn_executable, executable}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        :use_stdio,
-        args: args
-      ])
+    case Guard.wrap(executable, args) do
+      {:ok, {executable, args}, guarded} ->
+        port =
+          Port.open({:spawn_executable, executable}, [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            :use_stdio,
+            args: args
+          ])
 
-    try do
-      ownership = {deadline, owner_ref}
-      collect(port, ownership, max_bytes, [], 0)
-    after
-      stop(port)
+        try do
+          ownership = {deadline, owner_ref}
+          collect(port, ownership, max_bytes, [], 0)
+        after
+          stop(port, guarded)
+        end
+
+      {:error, {:spawn, reason}} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   rescue
     error in ErlangError -> {:error, error.original}
@@ -93,20 +104,25 @@ defmodule ExMaude.Subprocess do
     end
   end
 
-  defp stop(port) do
+  # Closing the port is the whole request to a guard, which then kills the
+  # program's process group. Without one the program's id is signalled.
+  defp stop(port, guarded) do
     case Port.info(port, :os_pid) do
       {:os_pid, pid} ->
         Port.close(port)
-
-        case :os.type() do
-          {:win32, _} -> System.cmd("taskkill", ["/F", "/PID", Integer.to_string(pid)])
-          _ -> System.cmd("kill", ["-KILL", Integer.to_string(pid)], stderr_to_stdout: true)
-        end
+        if guarded, do: Guard.await_exit(pid), else: kill(pid)
 
       nil ->
         :ok
     end
   rescue
     ArgumentError -> :ok
+  end
+
+  defp kill(pid) do
+    case :os.type() do
+      {:win32, _} -> System.cmd("taskkill", ["/F", "/PID", Integer.to_string(pid)])
+      _ -> System.cmd("kill", ["-KILL", Integer.to_string(pid)], stderr_to_stdout: true)
+    end
   end
 end

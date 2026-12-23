@@ -71,6 +71,9 @@ defmodule ExMaude.Pool do
     * `:pool_size` - Number of workers (default: from config)
     * `:pool_max_overflow` - Extra workers under load (default: from config)
 
+  Every other option goes to each worker, for example `:maude_path` or
+  `guard: :required` (see `ExMaude.Guard`).
+
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts \\ []) do

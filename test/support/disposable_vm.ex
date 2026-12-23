@@ -19,6 +19,7 @@ defmodule ExMaude.DisposableVM do
     * `:env` - environment for the VM; its children inherit it
     * `:sname` - short node name, for scripts that need distribution
     * `:watchdog` - seconds after which the VM is killed (default: 45)
+    * `:status` - exit status the VM is expected to end with (default: 0)
   """
   @spec run(String.t(), [String.t()], keyword()) :: {:ok, term()} | {:error, String.t()}
   def run(script, args, opts \\ []) do
@@ -44,7 +45,7 @@ defmodule ExMaude.DisposableVM do
         env: Keyword.get(opts, :env, [])
       )
 
-    with 0 <- status,
+    with true <- status == Keyword.get(opts, :status, 0),
          [_, encoded] <- Regex.run(~r/^#{marker} (\S+)$/m, output) do
       {:ok, :erlang.binary_to_term(Base.decode64!(encoded))}
     else

@@ -15,6 +15,14 @@
  * big-endian length followed by that many bytes. Keeping the cookie out of
  * argv prevents it from being exposed by local process-listing tools.
  *
+ * Ownership: Maude leads a process group that the bridge created, and the
+ * bridge ends that group. After the cookie, stdin is a lifeline: the VM holds
+ * its only other end and writes nothing more, so end-of-file there means the
+ * port is closed or the VM is gone. Every wait, including the wait for a
+ * running command, also watches that lifeline and the distribution socket.
+ * The bridge therefore notices a lost VM at once instead of at the command's
+ * deadline, and it keeps answering distribution ticks during a long command.
+ *
  * Protocol (v2 — every request carries a ref that is echoed back, so the
  * Elixir side can selectively receive its own reply and ignore stale ones):
  *   {execute, Ref, Command :: binary(), TimeoutMs :: integer(),
@@ -32,12 +40,12 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -46,8 +54,11 @@
 
 #include <ei.h>
 
+#include "maude_child.h"
+
 /* Forward declarations */
 static void handle_message(int fd, erlang_msg *emsg, ei_x_buff *buf);
+static int wait_event(int fd, short events, int64_t deadline);
 static int read_until_prompt(char **output, size_t *capacity, int timeout_ms,
                              size_t max_response_size);
 static int send_command(const char *cmd, size_t len, int64_t deadline);
@@ -58,7 +69,6 @@ static char *build_load_command(const char *path, size_t length,
                                 size_t *command_length);
 static void clear_secret(void *data, size_t len);
 static int64_t monotonic_ms(void);
-static int reap_with_timeout(pid_t pid, int timeout_ms);
 static char *find_prompt_boundary(char *output, size_t length, size_t start);
 static void encode_ok(ei_x_buff *response, const char *data, int data_len);
 static void encode_error(ei_x_buff *response, const char *reason);
@@ -70,6 +80,19 @@ static void encode_error(ei_x_buff *response, const char *reason);
 #define PROMPT_LEN 7
 #define MAX_COOKIE_SIZE 255
 
+/* What ended a wait. */
+#define WAIT_READY 1
+#define WAIT_TIMEOUT 0
+#define WAIT_LOST (-1)
+#define WAIT_FAILED (-2)
+
+/* read_until_prompt result when the controller went away or asked to stop. */
+#define READ_ABANDONED (-6)
+
+/* A distribution packet that has started to arrive must complete in time. */
+#define DIST_READ_TIMEOUT_MS 5000
+#define LOST_EXIT_STATUS 3
+
 /* Maude process state */
 typedef struct {
   pid_t pid;
@@ -79,6 +102,12 @@ typedef struct {
 
 static MaudeProcess maude = {0};
 static volatile sig_atomic_t running = 1;
+
+/* The port pipe once the cookie is read, and the distribution socket once
+ * connected. Both are -1 until then and in the unit tests. */
+static int lifeline_fd = -1;
+static int dist_fd = -1;
+static int controller_lost = 0;
 
 #ifdef EX_MAUDE_TEST
 static size_t scanned_windows = 0;
@@ -182,6 +211,7 @@ static int start_maude(const char *maude_path) {
     return -1;
   }
 
+  pid_t self = getpid();
   maude.pid = fork();
   if (maude.pid < 0) {
     perror("fork");
@@ -190,6 +220,9 @@ static int start_maude(const char *maude_path) {
 
   if (maude.pid == 0) {
     /* Child process */
+    if (child_enter_group(self) < 0)
+      _exit(125);
+
     close(stdin_pipe[1]);
     close(stdout_pipe[0]);
 
@@ -199,6 +232,10 @@ static int start_maude(const char *maude_path) {
 
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
+
+    /* Maude gets its three standard descriptors and nothing else: neither
+     * the bridge's port nor a socket of the distribution layer. */
+    child_close_inherited();
 
     /* Set MAUDE_LIB to the directory containing the Maude binary
      * so that Maude can find prelude.maude and other library files */
@@ -222,50 +259,38 @@ static int start_maude(const char *maude_path) {
   }
 
   /* Parent process */
+  setpgid(maude.pid, maude.pid);
   close(stdin_pipe[0]);
   close(stdout_pipe[1]);
 
   maude.stdin_fd = stdin_pipe[1];
   maude.stdout_fd = stdout_pipe[0];
-  /* Set stdout to non-blocking for select() */
+  /* Reads and writes never block; every wait goes through wait_event(). */
   set_nonblocking(maude.stdout_fd);
   set_nonblocking(maude.stdin_fd);
 
   return 0;
 }
 
-/* Stop the Maude subprocess */
+/* Stop Maude and everything else in its process group.
+ *
+ * An idle Maude exits on end-of-file. A busy one is signalled, as a group and
+ * only while its leader is still unreaped. With the controller gone there is
+ * nobody left to be gentle for. */
 static void stop_maude(void) {
   if (maude.pid > 0) {
     close(maude.stdin_fd);
 
-    if (!reap_with_timeout(maude.pid, 100)) {
-      kill(maude.pid, SIGTERM);
-
-      if (!reap_with_timeout(maude.pid, 200)) {
-        kill(maude.pid, SIGKILL);
-        waitpid(maude.pid, NULL, 0);
-      }
+    if (!controller_lost && !child_await_exit(maude.pid, 100)) {
+      child_signal_group(maude.pid, SIGTERM);
+      (void)child_await_exit(maude.pid, 200);
     }
 
+    (void)child_finish(maude.pid);
+    child_sweep_orphans();
     close(maude.stdout_fd);
     maude.pid = 0;
   }
-}
-
-static int reap_with_timeout(pid_t pid, int timeout_ms) {
-  int64_t deadline = monotonic_ms() + timeout_ms;
-
-  while (monotonic_ms() < deadline) {
-    pid_t result = waitpid(pid, NULL, WNOHANG);
-    if (result == pid || (result < 0 && errno == ECHILD))
-      return 1;
-    if (result < 0 && errno != EINTR)
-      return 0;
-    usleep(5000);
-  }
-
-  return 0;
 }
 
 /* Send command to Maude */
@@ -294,19 +319,16 @@ static int write_all(int fd, const char *data, size_t len, int64_t deadline) {
       errno = ETIMEDOUT;
       return -1;
     }
-    fd_set writefds;
-    FD_ZERO(&writefds);
-    FD_SET(fd, &writefds);
-    struct timeval tv = {(long)(remaining / 1000),
-                         (suseconds_t)((remaining % 1000) * 1000)};
-    int ready = select(fd + 1, NULL, &writefds, NULL, &tv);
-    if (ready < 0 && errno == EINTR)
-      continue;
-    if (ready == 0) {
+    int waited = wait_event(fd, POLLOUT, deadline);
+    if (waited == WAIT_TIMEOUT) {
       errno = ETIMEDOUT;
       return -1;
     }
-    if (ready < 0)
+    if (waited == WAIT_LOST) {
+      errno = ECANCELED;
+      return -1;
+    }
+    if (waited == WAIT_FAILED)
       return -1;
     ssize_t written = write(fd, data + total, len - total);
     if (written < 0) {
@@ -321,11 +343,147 @@ static int write_all(int fd, const char *data, size_t len, int64_t deadline) {
   return total == len ? 0 : -1;
 }
 
-static int64_t monotonic_ms(void) {
-  struct timespec now;
-  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+static int64_t monotonic_ms(void) { return child_now_ms(); }
+
+static void lose_controller(const char *reason) {
+  if (!controller_lost)
+    fprintf(stderr, "Controller lost: %s\n", reason);
+  controller_lost = 1;
+  running = 0;
+}
+
+/* The port pipe carries nothing after the cookie. Stray bytes are dropped;
+ * end-of-file means the port is closed. */
+static int lifeline_closed(void) {
+  char discarded[256];
+  ssize_t count = read(lifeline_fd, discarded, sizeof(discarded));
+
+  if (count > 0)
+    return 0;
+  if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+    return 0;
+  return 1;
+}
+
+/* Whether the message is `stop` or a tuple that starts with it. */
+static int is_stop_request(ei_x_buff *buf) {
+  int index = 0;
+  int version;
+  int arity;
+  char name[MAXATOMLEN];
+
+  if (ei_decode_version(buf->buff, &index, &version) < 0)
+    return 0;
+  (void)ei_decode_tuple_header(buf->buff, &index, &arity);
+  return ei_decode_atom(buf->buff, &index, name) == 0 &&
+         strcmp(name, "stop") == 0;
+}
+
+/* Takes what is readable on the distribution socket. Receiving also answers
+ * a tick, which keeps the VM from dropping this node during a long command.
+ * Returns -1 when the controller is gone or asked the bridge to stop. */
+static int service_distribution(int in_command) {
+  char probe;
+  ssize_t peeked = recv(dist_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+
+  if (peeked == 0) {
+    lose_controller("distribution closed");
     return -1;
-  return ((int64_t)now.tv_sec * 1000) + (now.tv_nsec / 1000000);
+  }
+  if (peeked < 0) {
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+    lose_controller("distribution failed");
+    return -1;
+  }
+
+  erlang_msg message;
+  ei_x_buff buffer;
+  int result = 0;
+  ei_x_new(&buffer);
+
+  /* Data is waiting, so an error here, a timeout included, leaves the stream
+   * out of step and the connection unusable. */
+  int got =
+      ei_xreceive_msg_tmo(dist_fd, &message, &buffer, DIST_READ_TIMEOUT_MS);
+
+  if (got == ERL_ERROR) {
+    lose_controller("distribution read failed");
+    result = -1;
+  } else if (got == ERL_MSG && message.msgtype == ERL_REG_SEND) {
+    if (!in_command) {
+      handle_message(dist_fd, &message, &buffer);
+    } else if (is_stop_request(&buffer)) {
+      /* The worker is going away and will not read a reply. */
+      running = 0;
+      result = -1;
+    }
+    /* The worker sends one request at a time, so anything else that arrives
+     * during a command is not from it and is dropped. */
+  }
+
+  ei_x_free(&buffer);
+  return result;
+}
+
+/* Waits until `fd` is ready for `events`, the deadline passes, or the
+ * controller is lost. Pass -1 as `fd` to wait for the controller alone; a
+ * request that arrives then is handled before this returns.
+ *
+ * Any reported condition counts: a closed pipe shows as readable on one
+ * system and as a bare hang-up on another. A lost controller outranks a
+ * finished command, because nobody is left to take its result. */
+static int wait_event(int fd, short events, int64_t deadline) {
+  while (running) {
+    child_reap_orphans(maude.pid);
+
+    int64_t remaining = deadline - monotonic_ms();
+    if (remaining <= 0)
+      return WAIT_TIMEOUT;
+
+    struct pollfd waits[3];
+    int count = 0;
+    int lifeline_at = -1;
+    int dist_at = -1;
+    int fd_at = -1;
+
+    if (lifeline_fd >= 0) {
+      lifeline_at = count;
+      waits[count++] = (struct pollfd){lifeline_fd, POLLIN, 0};
+    }
+    if (dist_fd >= 0) {
+      dist_at = count;
+      waits[count++] = (struct pollfd){dist_fd, POLLIN, 0};
+    }
+    if (fd >= 0) {
+      fd_at = count;
+      waits[count++] = (struct pollfd){fd, events, 0};
+    }
+
+    int ready =
+        poll(waits, (nfds_t)count, remaining > 1000 ? 1000 : (int)remaining);
+
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      return WAIT_FAILED;
+    }
+    if (ready == 0)
+      continue;
+
+    if (lifeline_at >= 0 && waits[lifeline_at].revents != 0 &&
+        lifeline_closed()) {
+      lose_controller("port closed");
+      return WAIT_LOST;
+    }
+    if (dist_at >= 0 && waits[dist_at].revents != 0 &&
+        service_distribution(fd >= 0) < 0)
+      return WAIT_LOST;
+    if (fd_at >= 0 && waits[fd_at].revents != 0)
+      return WAIT_READY;
+  }
+
+  return WAIT_LOST;
 }
 
 /* Read from Maude until we see the prompt
@@ -335,12 +493,11 @@ static int64_t monotonic_ms(void) {
  *          -3 on EOF (Maude closed)
  *          -4 when the configured response ceiling is exceeded
  *          -5 on allocation failure
+ *          -6 when the controller went away or asked to stop
  */
 static int read_until_prompt(char **output, size_t *capacity, int timeout_ms,
                              size_t max_response_size) {
   size_t total = 0;
-  fd_set readfds;
-  struct timeval tv;
   int prompt_found = 0;
   int64_t deadline = monotonic_ms() + timeout_ms;
 
@@ -356,26 +513,21 @@ static int read_until_prompt(char **output, size_t *capacity, int timeout_ms,
     if (remaining <= 0)
       break;
 
-    FD_ZERO(&readfds);
-    FD_SET(maude.stdout_fd, &readfds);
+    int waited = wait_event(maude.stdout_fd, POLLIN, deadline);
 
-    tv.tv_sec = (long)(remaining / 1000);
-    tv.tv_usec = (suseconds_t)((remaining % 1000) * 1000);
-
-    int ready = select(maude.stdout_fd + 1, &readfds, NULL, NULL, &tv);
-
-    if (ready < 0) {
-      if (errno == EINTR)
-        continue;
-      perror("select");
+    if (waited == WAIT_FAILED) {
+      perror("poll");
       (*output)[total] = '\0';
       return -2; /* Read error */
     }
 
-    if (ready == 0) {
-      /* Timeout - no more data available */
-      break;
+    if (waited == WAIT_LOST) {
+      (*output)[total] = '\0';
+      return READ_ABANDONED;
     }
+
+    if (waited == WAIT_TIMEOUT)
+      break;
 
     char buf[4096];
     ssize_t n = read(maude.stdout_fd, buf, sizeof(buf));
@@ -456,7 +608,8 @@ static int read_until_prompt(char **output, size_t *capacity, int timeout_ms,
   }
 
   if (!prompt_found) {
-    return -1; /* Timeout without finding prompt */
+    /* Timeout without finding prompt, unless the bridge is stopping. */
+    return running ? -1 : READ_ABANDONED;
   }
 
   return (int)total; /* Success - return output length (may be 0) */
@@ -637,9 +790,12 @@ static void handle_message(int fd, erlang_msg *emsg, ei_x_buff *buf) {
     /* Send command to Maude */
     int64_t command_deadline = monotonic_ms() + clamp_timeout(timeout_ms);
     if (send_command(command, bin_size, command_deadline) < 0) {
+      int reason = errno;
       free(command);
+      if (!running)
+        goto discard;
       encode_error(&response,
-                   errno == ETIMEDOUT ? "read_timeout" : "send_failed");
+                   reason == ETIMEDOUT ? "read_timeout" : "send_failed");
       goto send_response;
     }
     free(command);
@@ -651,7 +807,10 @@ static void handle_message(int fd, erlang_msg *emsg, ei_x_buff *buf) {
                                     (int)(command_deadline - monotonic_ms()),
                                     clamp_response_limit(max_response_bytes));
 
-    if (out_len == -1) {
+    if (out_len == READ_ABANDONED) {
+      free(output);
+      goto discard;
+    } else if (out_len == -1) {
       encode_error(&response, "read_timeout");
     } else if (out_len == -3) {
       encode_error(&response, "maude_eof");
@@ -716,9 +875,12 @@ static void handle_message(int fd, erlang_msg *emsg, ei_x_buff *buf) {
     /* Send load command to Maude */
     int64_t command_deadline = monotonic_ms() + clamp_timeout(timeout_ms);
     if (send_command(command, command_length, command_deadline) < 0) {
+      int reason = errno;
       free(command);
+      if (!running)
+        goto discard;
       encode_error(&response,
-                   errno == ETIMEDOUT ? "read_timeout" : "load_send_failed");
+                   reason == ETIMEDOUT ? "read_timeout" : "load_send_failed");
       goto send_response;
     }
     free(command);
@@ -730,7 +892,10 @@ static void handle_message(int fd, erlang_msg *emsg, ei_x_buff *buf) {
                                     (int)(command_deadline - monotonic_ms()),
                                     clamp_response_limit(max_response_bytes));
 
-    if (out_len == -1) {
+    if (out_len == READ_ABANDONED) {
+      free(output);
+      goto discard;
+    } else if (out_len == -1) {
       encode_error(&response, "read_timeout");
     } else if (out_len == -3) {
       encode_error(&response, "maude_eof");
@@ -750,6 +915,11 @@ static void handle_message(int fd, erlang_msg *emsg, ei_x_buff *buf) {
 send_response:
   ei_send(fd, &emsg->from, response.buff, response.index);
   ei_x_free(&response);
+  return;
+
+discard:
+  /* Nobody is waiting for this reply. */
+  ei_x_free(&response);
 }
 
 /* Connect to Erlang node with retry logic and exponential backoff */
@@ -768,8 +938,9 @@ static int connect_with_retry(ei_cnode *ec, char *nodename, int max_retries) {
         "Connection attempt %d/%d failed (errno: %d), retrying in %dms...\n",
         attempt, max_retries, erl_errno, delay_ms);
 
-    usleep(delay_ms * 1000); /* Convert to microseconds */
-    delay_ms *= 2;           /* Exponential backoff */
+    if (wait_event(-1, 0, monotonic_ms() + delay_ms) == WAIT_LOST)
+      break;
+    delay_ms *= 2; /* Exponential backoff */
     if (delay_ms > 2000)
       delay_ms = 2000; /* Cap at 2 seconds */
   }
@@ -797,6 +968,11 @@ int main(int argc, char **argv) {
   char *erlang_node = argv[3];
   char cookie[MAX_COOKIE_SIZE + 1] = {0};
 
+  /* A port program inherits the VM's blocked and ignored signals. */
+  child_reset_signals();
+  child_close_inherited();
+  child_adopt_orphans();
+
   /* Setup signal handlers */
   signal(SIGTERM, handle_signal);
   signal(SIGINT, handle_signal);
@@ -807,6 +983,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Failed to initialize ei library\n");
     return 1;
   }
+
+  /* The cookie is the only thing the VM ever writes to this pipe. Taking it
+   * first turns the pipe into a lifeline before Maude exists. */
+  if (read_cookie(cookie, sizeof(cookie)) < 0) {
+    fprintf(stderr, "Failed to read Erlang distribution cookie\n");
+    clear_secret(cookie, sizeof(cookie));
+    return 1;
+  }
+  lifeline_fd = STDIN_FILENO;
 
   /* Start Maude subprocess */
   fprintf(stderr, "Starting Maude: %s\n", maude_path);
@@ -823,18 +1008,12 @@ int main(int argc, char **argv) {
   fflush(stderr);
   if (ready_result < 0) {
     fprintf(stderr, "Maude did not become ready\n");
+    clear_secret(cookie, sizeof(cookie));
     stop_maude();
-    return 1;
+    return controller_lost ? LOST_EXIT_STATUS : 1;
   }
   fprintf(stderr, "Maude ready\n");
   fflush(stderr);
-
-  if (read_cookie(cookie, sizeof(cookie)) < 0) {
-    fprintf(stderr, "Failed to read Erlang distribution cookie\n");
-    clear_secret(cookie, sizeof(cookie));
-    stop_maude();
-    return 1;
-  }
 
   /* Initialize C-Node */
   ei_cnode ec;
@@ -866,46 +1045,24 @@ int main(int argc, char **argv) {
         "Failed to connect to Erlang node after 10 retries: %s (errno: %d)\n",
         erlang_node, erl_errno);
     stop_maude();
-    return 1;
+    return controller_lost ? LOST_EXIT_STATUS : 1;
   }
+  dist_fd = fd;
   fprintf(stderr, "Connected to Erlang node\n");
 
   /* Signal ready to parent process */
   printf("READY\n");
   fflush(stdout);
 
-  /* Main message loop */
-  erlang_msg emsg;
-  ei_x_buff buf;
-  ei_x_new(&buf);
-
-  while (running) {
-    /* Use timeout variant - handles select internally */
-    int got = ei_xreceive_msg_tmo(fd, &emsg, &buf, 1000); /* 1 second timeout */
-
-    if (got == ERL_TICK) {
-      /* Heartbeat, ignore */
-      continue;
-    } else if (got == ERL_ERROR) {
-      if (erl_errno == ETIMEDOUT) {
-        /* Timeout is normal, check running flag and continue */
-        continue;
-      }
-      fprintf(stderr, "Connection error (errno: %d)\n", erl_errno);
-      break;
-    } else if (got == ERL_MSG) {
-      handle_message(fd, &emsg, &buf);
-      ei_x_free(&buf);
-      ei_x_new(&buf);
-    }
-  }
+  /* Main loop. Requests are handled inside the wait. */
+  while (running)
+    (void)wait_event(-1, 0, monotonic_ms() + 1000);
 
   /* Cleanup */
   fprintf(stderr, "Shutting down...\n");
-  ei_x_free(&buf);
-  close(fd);
   stop_maude();
+  close(fd);
 
   fprintf(stderr, "Goodbye\n");
-  return 0;
+  return controller_lost ? LOST_EXIT_STATUS : 0;
 }

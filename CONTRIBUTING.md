@@ -46,6 +46,27 @@ mix test.stress --seed 7             # Repeat a workload
 
 Run it after changing a backend, the pool or `lib/ex_maude/dispatch.ex`.
 
+## Interpreter Ownership Tests
+
+Three layers check that no interpreter outlives its worker or the VM. Run them
+after changing `c_src`, a backend's start or stop path, or `ExMaude.Guard`.
+
+```bash
+make -C c_src test                  # The guard and the bridge's waits, in C
+mix test test/ex_maude/pool_shutdown_test.exs   # A fake interpreter, every VM exit
+mix test.nif && mix test.cnode      # The same for the other two backends
+mix test --include integration test/ex_maude/real_maude_shutdown_test.exs
+```
+
+The first prints two notes on macOS, where a killed guard and a process that
+left its group cannot be ended. Both are checked on Linux. The last command
+needs Maude and holds real interpreters in four states: rewriting, waiting for a
+timer, waiting for a second Maude process, and waiting for a shell command.
+
+A test that records which processes a worker started uses
+`ExMaude.OSProcess.tree/1`, because a guarded worker's own process is the guard
+and Maude is its child.
+
 ## Code Quality
 
 Before submitting a PR, ensure:

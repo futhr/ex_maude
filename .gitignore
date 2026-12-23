@@ -23,6 +23,8 @@ priv/native/
 c_src/*.o
 c_src/maude_bridge
 priv/maude_bridge
+priv/maude_guard
 .DS_Store
 
 /c_src/maude_bridge_test
+/c_src/maude_guard_test

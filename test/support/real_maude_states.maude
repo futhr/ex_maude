@@ -1,0 +1,52 @@
+*** Interpreter states for test/ex_maude/real_maude_shutdown_test.exs. Each
+*** command below leaves a real Maude in a state that end-of-input alone does
+*** not end.
+
+load metaInterpreter
+load time
+
+*** reduce in SHUTDOWN-SPIN : spin(t) .
+*** Never ends and keeps one processor busy in constant memory.
+fmod SHUTDOWN-SPIN is
+  sort B .
+  ops t f : -> B .
+  op spin : B -> B .
+  eq spin(t) = spin(f) .
+  eq spin(f) = spin(t) .
+endfm
+
+*** erewrite in SHUTDOWN-SLEEP : sleep(600000000000) .
+*** Waits ten minutes for a timer, idle, and reads no input while it does. The
+*** duration is in nanoseconds.
+mod SHUTDOWN-SLEEP is
+  including TIME .
+  op me : -> Oid .
+  op Sleeper : -> Cid .
+  op sleep : NzNat -> Configuration .
+  op later : NzNat -> Msg .
+  op done : -> Configuration .
+  vars O T : Oid .
+  var N : NzNat .
+  eq sleep(N) = <> < me : Sleeper | none > createTimer(timeManager, me) later(N) .
+  rl < me : Sleeper | none > createdTimer(me, O, T) later(N) =>
+     < me : Sleeper | none > startTimer(T, me, oneShot, N) .
+  rl < me : Sleeper | none > startedTimer(me, T) => < me : Sleeper | none > .
+  rl < me : Sleeper | none > timeOut(me, T) => done .
+endm
+
+*** erewrite in SHUTDOWN-META : go('spin['t.B]) .
+*** Starts a second Maude process that never ends, and waits for it.
+mod SHUTDOWN-META is
+  protecting META-INTERPRETER .
+  op me : -> Oid .
+  op User : -> Cid .
+  op go : Term -> Configuration .
+  op todo : Term -> Attribute .
+  vars X Y Z : Oid .
+  var T : Term .
+  eq go(T) = <> < me : User | todo(T) > createInterpreter(interpreterManager, me, newProcess) .
+  rl < X : User | todo(T) > createdInterpreter(X, Y, Z) =>
+     < X : User | todo(T) > insertModule(Z, X, upModule('SHUTDOWN-SPIN, true)) .
+  rl < X : User | todo(T) > insertedModule(X, Y) =>
+     < X : User | todo(T) > reduceTerm(Y, X, 'SHUTDOWN-SPIN, T) .
+endm

@@ -41,7 +41,9 @@ defmodule ExMaude.Telemetry do
   measurements below, with metadata `%{pid: pid, backend: :port | :cnode | :nif}`.
 
   `[:ex_maude, :server, :start]`
-  - Metadata also includes `%{maude_path: String.t}`
+  - Metadata also includes `%{maude_path: String.t, guarded: boolean}`.
+    `guarded` says whether the interpreter ends with the VM however the VM
+    ends; see `ExMaude.Guard`.
   - Emitted when a worker's Maude process is ready. Also fires when the pool
     replaces a worker after a timeout or crash.
 

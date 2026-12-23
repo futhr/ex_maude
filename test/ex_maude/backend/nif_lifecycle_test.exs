@@ -14,7 +14,7 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
   @moduletag :integration
 
   alias ExMaude.Backend.NIF
-  alias ExMaude.Error
+  alias ExMaude.{Error, Guard, OSProcess}
 
   @fake_maude Path.expand("../../support/fake_maude.sh", __DIR__)
   @fake_silent Path.expand("../../support/fake_silent.sh", __DIR__)
@@ -148,26 +148,91 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
     end
   end
 
-  describe "owner loss" do
-    test "killing a worker ends its native call and child long before the timeout" do
-      pid = start_fake_worker()
-      os_pid = os_pid(pid)
+  # Guarded workers end their interpreter by closing a pipe that only the
+  # library holds. Unguarded ones, used where the guard is not built, signal
+  # its process id.
+  for guard <- [true, false] do
+    describe "interpreter ownership with guard: #{guard}" do
+      @describetag guard: guard
+
+      test "killing a worker ends its native call and child long before the timeout",
+           %{guard: guard} do
+        pid = start_fake_worker(guard: guard)
+        os_pids = worker_processes(pid, guard)
+        ref = Process.monitor(pid)
+        test_pid = self()
+
+        spawn(fn ->
+          send(test_pid, :calling)
+          NIF.execute(pid, "hang", timeout: 60_000)
+        end)
+
+        assert_receive :calling
+        Process.sleep(100)
+        Process.exit(pid, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+        assert OSProcess.await_gone(os_pids) == []
+        assert_no_pending_cleanup()
+      end
+
+      test "a caller's death ends its native call and child long before the timeout",
+           %{guard: guard} do
+        pid = start_fake_worker(guard: guard)
+        os_pids = worker_processes(pid, guard)
+        ref = Process.monitor(pid)
+        {caller, caller_ref} = spawn_monitor(fn -> NIF.execute(pid, "hang", timeout: 60_000) end)
+        Process.sleep(100)
+        Process.exit(caller, :kill)
+        assert_receive {:DOWN, ^caller_ref, _, _, :killed}
+        assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 2_000
+        assert OSProcess.await_gone(os_pids) == []
+        assert_no_pending_cleanup()
+      end
+
+      test "a timed-out command ends the interpreter", %{guard: guard} do
+        pid = start_fake_worker(guard: guard)
+        os_pids = worker_processes(pid, guard)
+        ref = Process.monitor(pid)
+
+        assert {:error, %Error{type: :timeout}} = NIF.execute(pid, "hang", timeout: 100)
+        assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
+        assert OSProcess.await_gone(os_pids) == []
+        assert_no_pending_cleanup()
+      end
+    end
+  end
+
+  describe "guard" do
+    @tag :tmp_dir
+    test "a guarded interpreter's descendants end with it", %{tmp_dir: dir} do
+      fake = OSProcess.with_env(dir, @fake_maude, "FAKE_MAUDE_JOURNAL", dir)
+      pid = start_fake_worker(guard: true, maude_path: fake)
       ref = Process.monitor(pid)
-      test_pid = self()
 
-      spawn(fn ->
-        send(test_pid, :calling)
-        NIF.execute(pid, "hang", timeout: 60_000)
-      end)
+      assert {:error, %Error{type: :timeout}} = NIF.execute(pid, "brood", timeout: 300)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
 
-      assert_receive :calling
-      Process.sleep(100)
-      Process.exit(pid, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
-      assert_process_gone(os_pid)
+      assert [file] = Path.wildcard(Path.join(dir, "*.brood"))
+      {child, ""} = Integer.parse(String.trim(File.read!(file)))
+      assert OSProcess.await_gone([child]) == []
       assert_no_pending_cleanup()
     end
 
+    @tag capture_log: true
+    test "a worker refuses to start unguarded when the guard is required" do
+      Process.flag(:trap_exit, true)
+      missing = Path.join(System.tmp_dir!(), "no_guard_#{System.unique_integer([:positive])}")
+      opts = [maude_path: @fake_maude, preload_modules: [], guard_path: missing]
+
+      assert {:error, {:guard_unavailable, ^missing}} = NIF.start_link([guard: :required] ++ opts)
+
+      assert {:ok, pid} = NIF.start_link([guard: true] ++ opts)
+      assert [_] = worker_processes(pid, false)
+      GenServer.stop(pid)
+    end
+  end
+
+  describe "owner loss" do
     test "a worker retires when its caller dies during a command" do
       pid = start_fake_worker()
       ref = Process.monitor(pid)
@@ -176,19 +241,6 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
       Process.exit(caller, :kill)
       assert_receive {:DOWN, ^caller_ref, _, _, :killed}
       assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 3_000
-    end
-
-    test "a caller's death ends its native call and child long before the timeout" do
-      pid = start_fake_worker()
-      os_pid = os_pid(pid)
-      ref = Process.monitor(pid)
-      {caller, caller_ref} = spawn_monitor(fn -> NIF.execute(pid, "hang", timeout: 60_000) end)
-      Process.sleep(100)
-      Process.exit(caller, :kill)
-      assert_receive {:DOWN, ^caller_ref, _, _, :killed}
-      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :caller_lost}}, 2_000
-      assert_process_gone(os_pid)
-      assert_no_pending_cleanup()
     end
 
     test "the native call writes nothing for a caller that is already gone" do
@@ -334,8 +386,11 @@ defmodule ExMaude.Backend.NIFLifecycleTest do
     end) || flunk("pool never recovered an available worker")
   end
 
-  defp os_pid(worker) do
-    to_string(NIF.Native.child_pid(:sys.get_state(worker).handle))
+  # The worker's own child and, behind a guard, the interpreter.
+  defp worker_processes(worker, guard) do
+    os_pids = OSProcess.tree(NIF.Native.child_pid(:sys.get_state(worker).handle))
+    assert length(os_pids) == if(guard and Guard.available?(), do: 2, else: 1)
+    os_pids
   end
 
   defp assert_no_pending_cleanup do

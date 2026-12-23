@@ -21,13 +21,16 @@ defmodule ExMaude.MixProject do
       test_coverage: [tool: ExCoveralls],
       elixirc_paths: elixirc_paths(Mix.env()),
       aliases: aliases(),
-      # Optional C-Node bridge; Make handles incremental rebuilds.
+      # The interpreter guard and the optional C-Node bridge; Make handles
+      # incremental rebuilds.
       compilers: maybe_add_make_compiler(),
       make_targets: ["all"],
       make_clean: ["clean"],
       make_cwd: "c_src",
       make_error_message: """
-      C-Node compilation failed. Set EX_MAUDE_BUILD_CNODE=0 for a Port-only installation.
+      Compiling the native helpers failed. Set EX_MAUDE_BUILD_CNODE=0 to install
+      without them: the Port backend still works, but without the guard that ends
+      interpreters when the VM exits abruptly (see ExMaude.Guard).
 
       For C-Node support, ensure erl_interface is available:
         erl -noshell -eval 'io:format("~p~n", [code:lib_dir(erl_interface)]), halt().'
@@ -39,13 +42,14 @@ defmodule ExMaude.MixProject do
     ]
   end
 
-  # Automatic builds require a C toolchain; Port-only installs can opt out.
+  # Automatic builds require a C toolchain; installs without one can opt out.
+  # The guard needs only the compiler. The Makefile adds the bridge when
+  # erl_interface is installed.
   defp maybe_add_make_compiler do
     available? =
       File.dir?("c_src") and match?({:unix, _}, :os.type()) and
         System.find_executable("make") != nil and
-        System.find_executable(System.get_env("CC", "cc")) != nil and
-        match?(path when is_list(path), :code.lib_dir(:erl_interface))
+        System.find_executable(System.get_env("CC", "cc")) != nil
 
     case System.get_env("EX_MAUDE_BUILD_CNODE") do
       "0" -> Mix.compilers()
@@ -121,6 +125,8 @@ defmodule ExMaude.MixProject do
       files: ~w[
         lib
         c_src/maude_bridge.c
+        c_src/maude_guard.c
+        c_src/maude_child.h
         c_src/Makefile
         c_src/.clang-format
         c_src/.clang-tidy
@@ -203,6 +209,7 @@ defmodule ExMaude.MixProject do
           ExMaude.Backend.Port,
           ExMaude.Backend.CNode,
           ExMaude.Backend.NIF,
+          ExMaude.Guard,
           ExMaude.Binary,
           ExMaude.Config
         ],

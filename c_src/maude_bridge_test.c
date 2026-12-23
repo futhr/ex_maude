@@ -50,9 +50,95 @@ static void test_linear_response_scan(void) {
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void forget_controller(void) {
+  running = 1;
+  controller_lost = 0;
+  lifeline_fd = -1;
+  dist_fd = -1;
+}
+
+static void test_closed_port_ends_a_wait(void) {
+  int port[2], interpreter[2];
+  assert(pipe(port) == 0 && pipe(interpreter) == 0);
+  lifeline_fd = port[0];
+
+  /* Bytes after the cookie are dropped and do not end anything. */
+  assert(write(port[1], "x", 1) == 1);
+  assert(wait_event(interpreter[0], POLLIN, monotonic_ms() + 100) ==
+         WAIT_TIMEOUT);
+  assert(running && !controller_lost);
+
+  /* An empty pipe without a writer is a bare hang-up on Linux and readable
+   * elsewhere. Either way it outranks output that is ready. */
+  assert(write(interpreter[1], "Maude> ", 7) == 7);
+  close(port[1]);
+  int64_t started = monotonic_ms();
+  assert(wait_event(interpreter[0], POLLIN, started + 5000) == WAIT_LOST);
+  assert(monotonic_ms() - started < 1000);
+  assert(!running && controller_lost);
+
+  close(port[0]);
+  close(interpreter[0]);
+  close(interpreter[1]);
+  forget_controller();
+}
+
+static void test_closed_port_abandons_a_command(void) {
+  int port[2], interpreter[2];
+  assert(pipe(port) == 0 && pipe(interpreter) == 0);
+  lifeline_fd = port[0];
+  maude.stdout_fd = interpreter[0];
+
+  pid_t closer = fork();
+  assert(closer >= 0);
+  if (closer == 0) {
+    close(port[0]);
+    usleep(100000);
+    _exit(0); /* closes the last write end of the port */
+  }
+  close(port[1]);
+
+  size_t capacity = 0;
+  char *output = NULL;
+  int64_t started = monotonic_ms();
+  assert(read_until_prompt(&output, &capacity, 5000, 1024) == READ_ABANDONED);
+  assert(monotonic_ms() - started < 1000);
+  free(output);
+
+  assert(waitpid(closer, NULL, 0) == closer);
+  close(port[0]);
+  close(interpreter[0]);
+  close(interpreter[1]);
+  forget_controller();
+}
+
+static void test_closed_distribution_ends_a_wait(void) {
+  int sockets[2], interpreter[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+  assert(pipe(interpreter) == 0);
+  dist_fd = sockets[0];
+
+  assert(wait_event(interpreter[0], POLLIN, monotonic_ms() + 100) ==
+         WAIT_TIMEOUT);
+
+  close(sockets[1]);
+  int64_t started = monotonic_ms();
+  assert(wait_event(interpreter[0], POLLIN, started + 5000) == WAIT_LOST);
+  assert(monotonic_ms() - started < 1000);
+  assert(!running && controller_lost);
+
+  close(sockets[0]);
+  close(interpreter[0]);
+  close(interpreter[1]);
+  forget_controller();
+}
+
 int main(void) {
   test_fragmented_prompt();
   test_linear_response_scan();
-  puts("C prompt framing and linear scan regressions passed");
+  test_closed_port_ends_a_wait();
+  test_closed_port_abandons_a_command();
+  test_closed_distribution_ends_a_wait();
+  puts("C prompt framing, linear scan and lost-controller regressions passed");
   return 0;
 }

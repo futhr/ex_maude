@@ -212,10 +212,74 @@ caller died. `ExMaude.Maude` then runs the command on another worker, inside the
 same wait for a worker. It never repeats a command that may have reached Maude:
 a worker that was killed or crashed returns a `:pool_error`.
 
+### When the VM goes away
+
 Stopping a pool waits for its workers, for up to 6.5 seconds. An orderly VM stop
 therefore leaves no interpreter running, including one that is busy with a
-command. An abrupt halt gives no such guarantee: a busy Port or NIF interpreter
-keeps running, and a C-Node bridge ends with its command's deadline.
+command.
+
+The VM never signals an operating-system process. When it halts, crashes or is
+killed it only closes its pipes, and a Maude that is rewriting does not read
+them. ExMaude therefore starts each interpreter behind a small helper,
+`maude_guard`, that kills the interpreter's whole process group as soon as the
+VM's end of the pipe closes. The C-Node bridge does the same for the Maude it
+starts. See `ExMaude.Guard`.
+
+| How the VM ends | With the guard | Without it |
+|---|---|---|
+| `System.stop/1`, application stop | Nothing is left | Nothing is left |
+| `System.halt/1`, the end of `mix run` or `mix test` | Nothing is left | A busy interpreter keeps running |
+| Crash, `SIGKILL`, out-of-memory kill | Nothing is left | A busy interpreter keeps running |
+
+"Nothing" includes processes that Maude started: the shell of an `ls` directive
+and meta-interpreters in their own process.
+
+The guard is compiled with the package when a C compiler and Make are present.
+Check it at boot, or make its absence a start failure:
+
+```elixir
+ExMaude.Guard.available?()
+
+config :ex_maude, guard: :required   # true (default) | false | :required
+```
+
+Limits you should know:
+
+- **macOS** has no way to end a process when its parent dies. If the guard
+  itself is killed with `SIGKILL`, its interpreter stays. A process that moves
+  to a session of its own, as a PTY wrapper's child does, is not in the guard's
+  process group; it ends only because it loses its terminal. Linux has neither
+  limit.
+- **Windows** has no guard.
+- **Without the guard**, a NIF interpreter also inherits the VM's open
+  descriptors, including the pipes that other workers' helpers watch. A busy
+  one that outlives the VM keeps a C-Node bridge of the same VM from noticing.
+  A worker that runs unguarded without `guard: false` logs one warning.
+- A VM that writes a crash dump closes its pipes only when the dump is
+  written. Set `ERL_CRASH_DUMP_SECONDS` to bound that.
+- Give the VM more than the pool's 6.5 seconds between the stop signal and the
+  kill: `terminationGracePeriodSeconds`, Fly's `kill_timeout` or systemd's
+  `TimeoutStopSec`. With systemd, `KillMode=mixed` signals only the VM, so
+  interpreters are not ended behind the workers' backs during a stop.
+- C-Node commands may now run longer than the node's tick time. The bridge
+  answers ticks during a command.
+
+### Maude code can run shell commands
+
+Maude's `ls` and `ll` directives pass the rest of their line to a shell, with no
+flag to turn that off. A file that is loaded can contain such a line, and so can
+a term: `"1 .\nls ..."` passed to `ExMaude.reduce/3` ends the reduction and
+starts the directive. Treat every module name, term, pattern and condition, and
+every string that reaches `ExMaude.Maude.execute/2`, `load_file/2` or
+`load_module/2`, as code with the VM user's rights. Build Maude source only from
+values you generate or validate. Reject control characters in any text you
+interpolate.
+
+The `ExMaude.IoT` and `ExMaude.AI` functions take data and not code. They reject
+control characters and write every string as an escaped Maude string literal.
+
+Send one command per call. A worker returns at the first prompt, so the output
+of a second command in the same string belongs to no caller.
 
 ### Running the NIF backend
 
@@ -227,7 +291,7 @@ concurrent commands than schedulers delay both. Keep the total of
 
 - On shutdown, stop the NIF pools, then call `ExMaude.Backend.NIF.drain/1`. It
   waits until every interpreter is reaped and refuses new ones until the VM
-  restarts. An abrupt halt cannot guarantee this cleanup.
+  restarts. After an abrupt halt the guard ends the interpreters instead.
 - Restart the VM to upgrade the native library. In-place upgrades are not
   supported. Do not purge the NIF modules in a running VM.
 

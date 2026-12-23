@@ -109,6 +109,7 @@ config :ex_maude,
   timeout: 5_000,                      # Default command timeout (ms)
   max_response_bytes: 16_777_216,      # Per-command output ceiling (16 MiB)
   use_pty: false,                      # PTY wrapper opt-in (Port backend only)
+  guard: true,                         # true | false | :required, see ExMaude.Guard
   preload_modules: [],                 # Modules loaded when workers start
   telemetry_include_commands: false   # Keep command text out of telemetry
 ```
@@ -124,6 +125,7 @@ config :ex_maude,
 | `timeout` | `integer()` | `5000` | Default command timeout in ms |
 | `max_response_bytes` | `integer()` | `16777216` | Maximum response bytes accepted before the worker is replaced |
 | `use_pty` | `boolean()` | `false` | Wrap Maude in a PTY instead of pipes with `-interactive` |
+| `guard` | `true \| false \| :required` | `true` | Start Maude behind `maude_guard`, which ends it when the VM goes away. `:required` refuses to start a worker without it |
 | `preload_modules` | `[Path.t()]` | `[]` | Modules loaded by every worker at startup |
 | `telemetry_include_commands` | `boolean()` | `false` | Include truncated Maude commands in server telemetry; opt in only when commands contain no secrets |
 
@@ -435,6 +437,24 @@ worker's backend. All three backends run Maude in a separate OS process.
 | **C-Node** | Erlang distribution to a C bridge | Requires `epmd` and the compiled bridge |
 | **NIF** | Rustler NIF driving subprocess pipes | Rust runs in-BEAM; a native crash can crash the VM. Each running command occupies a dirty I/O scheduler shared with file operations |
 
+### Interpreters do not outlive the VM
+
+The Erlang VM never signals an operating-system process. When it halts, crashes
+or is killed, it only closes its pipes, and a Maude that is rewriting does not
+read them. Port and NIF workers therefore start Maude behind `maude_guard`, a
+small C helper that kills the interpreter's process group when the VM's end of
+the pipe closes. The C-Node bridge applies the same rule to the Maude it starts.
+Processes that Maude started go with it.
+
+```elixir
+ExMaude.Guard.available?()            # is the helper built and runnable here?
+config :ex_maude, guard: :required    # refuse to run without it
+```
+
+The helper needs a C compiler at build time. Without one, workers start Maude
+directly and a VM that exits abruptly can leave busy interpreters behind. See
+`ExMaude.Guard` for what each platform guarantees.
+
 ## Development
 
 ```bash
@@ -448,10 +468,10 @@ mix check --no-retry            # Run the full set of project checks
 mix docs
 ```
 
-The C bridge builds automatically when a C compiler, Make and Erlang's
-`erl_interface` are available. Set `EX_MAUDE_BUILD_CNODE=0` to skip it or
-`EX_MAUDE_BUILD_CNODE=1` to require it. Set `CC`, `CFLAGS` and `LDFLAGS` to
-customize the build.
+`maude_guard` builds automatically when a C compiler and Make are available.
+The C bridge builds with it when Erlang's `erl_interface` is installed too. Set
+`EX_MAUDE_BUILD_CNODE=0` to skip both or `EX_MAUDE_BUILD_CNODE=1` to require the
+build. Set `CC`, `CFLAGS` and `LDFLAGS` to customize it.
 
 ## Performance
 

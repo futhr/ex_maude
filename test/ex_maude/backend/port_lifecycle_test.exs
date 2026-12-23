@@ -12,7 +12,7 @@ defmodule ExMaude.Backend.PortLifecycleTest do
   import ExUnit.CaptureLog
 
   alias ExMaude.Backend.Port
-  alias ExMaude.Error
+  alias ExMaude.{Error, Guard, OSProcess}
 
   @fake_maude Path.expand("../../support/fake_maude.sh", __DIR__)
   @fake_silent Path.expand("../../support/fake_silent.sh", __DIR__)
@@ -91,20 +91,6 @@ defmodule ExMaude.Backend.PortLifecycleTest do
 
       assert {:noreply, %Port{pending: ^pending}} =
                Port.handle_info({:command_timeout, make_ref()}, state)
-    end
-  end
-
-  describe "busy guard" do
-    test "rejects a second command while one is in flight" do
-      pending = %{from: {self(), make_ref()}, ref: make_ref(), timer: make_ref(), timeout: 100}
-      state = %Port{pending: pending}
-
-      assert {:reply, {:error, %Error{type: :busy}}, ^state} =
-               Port.handle_call(
-                 {:execute, "reduce in NAT : 1 .", elem(ExMaude.Dispatch.new(100), 1)},
-                 {self(), make_ref()},
-                 state
-               )
     end
   end
 
@@ -323,35 +309,101 @@ defmodule ExMaude.Backend.PortLifecycleTest do
     end
   end
 
-  describe "os process cleanup" do
-    test "supervisor shutdown kills a wedged native process" do
-      {pid, os_pid, caller} = start_wedged_worker()
+  # Guarded workers end their interpreter by closing the port. Unguarded
+  # ones, used where the guard is not built, signal its process id.
+  for guard <- [true, false] do
+    describe "os process cleanup with guard: #{guard}" do
+      @describetag guard: guard
 
-      assert :ok = stop_supervised(Port)
-      assert Task.await(caller) == :worker_stopped
-      refute Process.alive?(pid)
-      wait_until_dead(os_pid, 50)
+      test "supervisor shutdown kills a wedged native process", %{guard: guard} do
+        {pid, os_pids, caller} = start_wedged_worker(guard)
+
+        assert :ok = stop_supervised(Port)
+        assert Task.await(caller) == :worker_stopped
+        refute Process.alive?(pid)
+        assert OSProcess.await_gone(os_pids) == []
+      end
+
+      test "an untrappable worker exit kills a wedged native process", %{guard: guard} do
+        {pid, os_pids, caller} = start_wedged_worker(guard)
+
+        Process.exit(pid, :kill)
+        assert Task.await(caller) == :worker_stopped
+        assert OSProcess.await_gone(os_pids) == []
+      end
+
+      test "the fake maude OS process is killed when the worker times out", %{guard: guard} do
+        pid = start_fake_worker(guard: guard)
+        os_pids = worker_processes(pid, guard)
+
+        ref = Process.monitor(pid)
+        Port.execute(pid, "hang", timeout: 50)
+        assert_receive {:DOWN, ^ref, :process, _, {:shutdown, :command_timeout}}, 1_000
+
+        assert OSProcess.await_gone(os_pids) == []
+      end
     end
+  end
 
-    test "an untrappable worker exit kills a wedged native process" do
-      {pid, os_pid, caller} = start_wedged_worker()
+  describe "busy guard" do
+    test "rejects a second command while one is in flight" do
+      pending = %{from: {self(), make_ref()}, ref: make_ref(), timer: make_ref(), timeout: 100}
+      state = %Port{pending: pending}
 
-      Process.exit(pid, :kill)
-      assert Task.await(caller) == :worker_stopped
-      wait_until_dead(os_pid, 50)
+      assert {:reply, {:error, %Error{type: :busy}}, ^state} =
+               Port.handle_call(
+                 {:execute, "reduce in NAT : 1 .", elem(ExMaude.Dispatch.new(100), 1)},
+                 {self(), make_ref()},
+                 state
+               )
     end
+  end
 
-    test "the fake maude OS process is killed when the worker times out" do
+  describe "guard" do
+    test "a worker is guarded when the guard is built" do
       pid = start_fake_worker()
-      %Port{os_pid: os_pid} = :sys.get_state(pid)
-      assert is_integer(os_pid)
+      assert :sys.get_state(pid).guarded == Guard.available?()
+    end
 
-      ref = Process.monitor(pid)
-      Port.execute(pid, "hang", timeout: 50)
-      assert_receive {:DOWN, ^ref, :process, _, {:shutdown, :command_timeout}}, 1_000
+    @tag capture_log: true
+    test "a worker refuses to start unguarded when the guard is required" do
+      Process.flag(:trap_exit, true)
+      missing = Path.join(System.tmp_dir!(), "no_guard_#{System.unique_integer([:positive])}")
+      opts = [maude_path: @fake_maude, use_pty: false, guard_path: missing]
 
-      # `kill -0` probes for existence: non-zero exit means the pid is gone.
-      wait_until_dead(os_pid, 50)
+      assert {:error, {:maude_start_failed, {:guard_unavailable, ^missing}}} =
+               Port.start_link([guard: :required] ++ opts)
+
+      assert {:ok, pid} = Port.start_link([guard: true] ++ opts)
+      refute :sys.get_state(pid).guarded
+      GenServer.stop(pid)
+    end
+
+    @tag :tmp_dir
+    @tag capture_log: true
+    test "a guard that cannot run here counts as missing", %{tmp_dir: dir} do
+      Process.flag(:trap_exit, true)
+
+      # A regular, executable file that is not the guard.
+      foreign = Path.join(dir, "maude_guard")
+      File.write!(foreign, "#!/bin/sh\nexit 1\n")
+      File.chmod!(foreign, 0o755)
+      opts = [maude_path: @fake_maude, use_pty: false, guard_path: foreign]
+
+      assert {:error, {:maude_start_failed, {:guard_unavailable, ^foreign}}} =
+               Port.start_link([guard: :required] ++ opts)
+
+      assert {:ok, pid} = Port.start_link([guard: true] ++ opts)
+      refute :sys.get_state(pid).guarded
+      assert {:ok, _} = Port.execute(pid, "still works", timeout: 5_000)
+      GenServer.stop(pid)
+    end
+
+    test "an invalid guard setting is rejected" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, {%ArgumentError{}, _}} =
+               Port.start_link(maude_path: @fake_maude, use_pty: false, guard: :sometimes)
     end
   end
 
@@ -368,17 +420,29 @@ defmodule ExMaude.Backend.PortLifecycleTest do
     %{state | pending: %{state.pending | request: request}}
   end
 
-  defp start_wedged_worker do
-    pid = start_fake_worker()
-    %Port{os_pid: os_pid} = :sys.get_state(pid)
+  # The worker's own process and, behind a guard, the interpreter.
+  defp worker_processes(pid, guard) do
+    %Port{os_pid: os_pid, guarded: guarded} = :sys.get_state(pid)
+    assert guarded == (guard and Guard.available?())
+
+    os_pids = OSProcess.tree(os_pid)
+    assert length(os_pids) == if(guarded, do: 2, else: 1)
+    os_pids
+  end
+
+  defp start_wedged_worker(guard) do
+    pid = start_fake_worker(guard: guard)
+    os_pids = worker_processes(pid, guard)
 
     on_exit(fn ->
-      System.cmd("kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
+      for os_pid <- os_pids do
+        System.cmd("kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
+      end
     end)
 
     caller = Task.async(fn -> execute_until_stopped(pid) end)
-    wait_until_stopped(os_pid)
-    {pid, os_pid, caller}
+    wait_until_stopped(List.last(os_pids))
+    {pid, os_pids, caller}
   end
 
   defp execute_until_stopped(pid) do
@@ -388,15 +452,8 @@ defmodule ExMaude.Backend.PortLifecycleTest do
   end
 
   defp wait_until_stopped(os_pid) do
-    Enum.reduce_while(1..100, nil, fn _, _ ->
-      {state, 0} = System.cmd("ps", ["-o", "state=", "-p", Integer.to_string(os_pid)])
-
-      if String.starts_with?(String.trim(state), "T") do
-        {:halt, :ok}
-      else
-        Process.sleep(10)
-        {:cont, nil}
-      end
+    Enum.find(1..100, fn _ ->
+      String.starts_with?(OSProcess.state(os_pid), "T") or (Process.sleep(10) && false)
     end) || flunk("native process did not reach the wedged state")
   end
 
@@ -414,14 +471,14 @@ defmodule ExMaude.Backend.PortLifecycleTest do
       on_exit(fn -> File.rm(loop_module) end)
 
       {:ok, pid} = Port.start_link(use_pty: false, preload_modules: [loop_module])
-      %Port{os_pid: os_pid} = :sys.get_state(pid)
+      os_pids = OSProcess.tree(:sys.get_state(pid).os_pid)
       ref = Process.monitor(pid)
 
       assert {:error, %Error{type: :timeout}} =
                Port.execute(pid, "rewrite in LOOP : a .", timeout: 300)
 
       assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :command_timeout}}, 1_000
-      wait_until_dead(os_pid, 100)
+      assert OSProcess.await_gone(os_pids) == []
     end
   end
 
@@ -436,24 +493,6 @@ defmodule ExMaude.Backend.PortLifecycleTest do
           {:cont, nil}
       end
     end) || flunk("pool never recovered an available worker")
-  end
-
-  defp wait_until_dead(os_pid, attempts) do
-    probe = fn ->
-      System.cmd("kill", ["-0", Integer.to_string(os_pid)], stderr_to_stdout: true)
-    end
-
-    Enum.reduce_while(1..attempts, nil, fn _, _ ->
-      case probe.() do
-        {_, 0} ->
-          Process.sleep(20)
-          {:cont, nil}
-
-        {_, _} ->
-          {:halt, :ok}
-      end
-    end) ||
-      flunk("OS process #{os_pid} still alive after worker stop")
   end
 
   describe "startup preloads" do

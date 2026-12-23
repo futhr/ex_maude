@@ -29,9 +29,13 @@ defmodule ExMaude.Backend.NIF do
 
   ## Shutdown and upgrades
 
-  An interpreter belongs to its worker and is killed when the worker exits,
+  An interpreter belongs to its worker and is ended when the worker exits,
   including a forced exit. Stop the pools, then call `drain/1` to wait until
   every child has been reaped.
+
+  The interpreter runs behind `maude_guard` when that helper is built, which
+  also ends it, and every process it started, when the VM halts, crashes or is
+  killed. See `ExMaude.Guard` and its `:guard` option.
 
   Native code cannot be upgraded in place. Replace the VM to deploy a new
   version, and never purge the backend's modules in a running one.
@@ -63,7 +67,7 @@ defmodule ExMaude.Backend.NIF do
   use GenServer
   require Logger
 
-  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Parser, Preloads, Telemetry}
+  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Guard, Parser, Preloads, Telemetry}
 
   @default_timeout 30_000
   @default_max_response_bytes 16 * 1024 * 1024
@@ -153,6 +157,13 @@ defmodule ExMaude.Backend.NIF do
     @spec start_before(String.t(), non_neg_integer(), integer()) ::
             reference() | {:error, term()}
     def start_before(_, _, _), do: :erlang.nif_error(:nif_not_loaded)
+
+    @doc false
+    # Starts Maude behind the guard at the first path. The second has to name
+    # the Maude executable itself. The deadline is as for start_before/3.
+    @spec start_guarded(String.t(), String.t(), non_neg_integer(), integer() | nil) ::
+            reference() | {:error, term()}
+    def start_guarded(_, _, _, _), do: :erlang.nif_error(:nif_not_loaded)
 
     @doc false
     # The limits are `{timeout_ms, deadline_ms, max_response_bytes}`.
@@ -313,8 +324,8 @@ defmodule ExMaude.Backend.NIF do
     startup_deadline = Keyword.get(opts, :startup_deadline_ms, :none)
     max_response_bytes = response_limit(opts[:max_response_bytes])
 
-    case start_native(maude_path, startup_timeout, startup_deadline) do
-      {:ok, handle} ->
+    case start_native(maude_path, startup_timeout, startup_deadline, opts) do
+      {:ok, handle, guarded} ->
         case preload_native_modules(
                handle,
                preload_modules,
@@ -323,7 +334,7 @@ defmodule ExMaude.Backend.NIF do
              ) do
           :ok ->
             Preloads.mark_loaded(pool, preload_modules)
-            emit_telemetry(:start, %{maude_path: maude_path})
+            emit_telemetry(:start, %{maude_path: maude_path, guarded: guarded})
 
             {:ok,
              %__MODULE__{
@@ -481,16 +492,28 @@ defmodule ExMaude.Backend.NIF do
     end
   end
 
-  defp start_native(maude_path, timeout, deadline) do
-    start = fn ->
-      if deadline == :none,
-        do: Native.start_with_timeout(maude_path, timeout),
-        else: Native.start_before(maude_path, timeout, deadline)
+  defp start_native(maude_path, timeout, deadline, opts) do
+    with {:ok, guard} <- Guard.launcher(opts) do
+      start_native(maude_path, timeout, deadline, guard, guard != nil)
     end
+  end
 
-    case safe_call(start) do
+  # The guard starts the program it is given and searches no path.
+  defp native_start(maude_path, timeout, deadline, guard) when is_binary(guard) do
+    program = System.find_executable(maude_path) || maude_path
+    Native.start_guarded(guard, program, timeout, if(deadline != :none, do: deadline))
+  end
+
+  defp native_start(maude_path, timeout, :none, nil),
+    do: Native.start_with_timeout(maude_path, timeout)
+
+  defp native_start(maude_path, timeout, deadline, nil),
+    do: Native.start_before(maude_path, timeout, deadline)
+
+  defp start_native(maude_path, timeout, deadline, guard, guarded) do
+    case safe_call(fn -> native_start(maude_path, timeout, deadline, guard) end) do
       {:ok, handle} when is_reference(handle) ->
-        {:ok, handle}
+        {:ok, handle, guarded}
 
       {:ok, other} ->
         {:error, {:nif_start_failed, Error.exception(:nif_error, inspect(other))}}

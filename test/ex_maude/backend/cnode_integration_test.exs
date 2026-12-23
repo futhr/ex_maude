@@ -5,6 +5,7 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
 
   alias ExMaude.Backend
   alias ExMaude.Backend.CNode
+  alias ExMaude.{DisposableVM, OSProcess}
 
   @moduletag :cnode
   @moduletag :integration
@@ -227,7 +228,14 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
   describe "bridge ownership" do
     defp bridge(worker), do: Integer.to_string(:sys.get_state(worker).os_pid)
 
-    defp assert_exits(os_pid, attempts \\ 300) do
+    # The bridge and the interpreter it started.
+    defp bridge_tree(worker) do
+      tree = OSProcess.tree(:sys.get_state(worker).os_pid)
+      assert length(tree) >= 2
+      tree
+    end
+
+    defp assert_exits(os_pid, attempts) do
       case System.cmd("kill", ["-0", os_pid], stderr_to_stdout: true) do
         {_, 0} when attempts > 0 -> Process.sleep(10) && assert_exits(os_pid, attempts - 1)
         {_, 0} -> flunk("bridge #{os_pid} is still running")
@@ -235,21 +243,68 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
       end
     end
 
-    test "a killed worker takes its bridge with it" do
+    test "a killed worker takes its bridge and interpreter with it" do
       {:ok, pid} = GenServer.start(CNode, maude_path: @fake_maude)
-      os_pid = bridge(pid)
+      tree = bridge_tree(pid)
       Process.exit(pid, :kill)
-      assert_exits(os_pid)
+      assert OSProcess.await_gone(tree) == []
     end
 
-    test "a supervisor shutdown stops the bridge" do
+    @tag :tmp_dir
+    test "a worker killed during a command leaves no descendant", %{tmp_dir: dir} do
+      # The worker's port is the bridge's lifeline, so nothing has to signal it.
+      fake = OSProcess.with_env(dir, @fake_maude, "FAKE_MAUDE_JOURNAL", dir)
+      {:ok, pid} = GenServer.start(CNode, maude_path: fake)
+
+      # A busy worker does not answer, so its bridge is read first.
+      bridge = :sys.get_state(pid).os_pid
+      spawn(fn -> CNode.execute(pid, "brood", timeout: 60_000) end)
+
+      brood =
+        Enum.find_value(1..300, fn _ ->
+          case Path.wildcard(Path.join(dir, "*.brood")) do
+            [file] -> Integer.parse(String.trim(File.read!(file)))
+            _ -> Process.sleep(10) && nil
+          end
+        end)
+
+      assert {child, ""} = brood
+      tree = OSProcess.tree(bridge)
+      assert length(tree) == 3
+      assert child in tree
+
+      killed = System.monotonic_time(:millisecond)
+      Process.exit(pid, :kill)
+      assert OSProcess.await_gone(tree) == []
+      assert System.monotonic_time(:millisecond) - killed < 2_000
+    end
+
+    test "a supervisor shutdown stops the bridge and its interpreter" do
       {:ok, supervisor} =
         Supervisor.start_link([{CNode, maude_path: @fake_maude}], strategy: :one_for_one)
 
       [{_, pid, _, _}] = Supervisor.which_children(supervisor)
-      os_pid = bridge(pid)
+      tree = bridge_tree(pid)
       :ok = Supervisor.stop(supervisor)
-      assert_exits(os_pid, 0)
+      assert OSProcess.await_gone(tree, 0) == []
+    end
+
+    test "a command that outlasts the node's tick time keeps its connection" do
+      name = "tick_#{System.pid()}_#{System.unique_integer([:positive])}"
+
+      assert {:ok, report} =
+               DisposableVM.run("cnode_tick_probe.exs", [@fake_maude, "9"],
+                 sname: name,
+                 erl: "-kernel net_ticktime 4"
+               )
+
+      assert report.ticktime == 4
+      assert report.elapsed >= 9_000
+      assert {:ok, answer} = report.result
+      assert answer =~ "echo:delay 9 tick"
+      assert {:ok, again} = report.again
+      assert again =~ "echo:after"
+      refute report.lost
     end
 
     test "a worker retires when its caller dies, long before the command timeout" do

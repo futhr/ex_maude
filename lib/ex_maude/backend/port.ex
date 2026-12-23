@@ -10,7 +10,8 @@ defmodule ExMaude.Backend.Port do
 
     * Full process isolation - Maude crashes don't affect the BEAM
     * Works with any Maude installation
-    * No native code compilation required
+    * Works without native code. With a C compiler present, the small
+      `maude_guard` helper is built and used; see `ExMaude.Guard`
 
   ## Trade-offs
 
@@ -23,7 +24,8 @@ defmodule ExMaude.Backend.Port do
       config :ex_maude,
         backend: :port,
         max_response_bytes: 16_777_216,
-        use_pty: false  # Set to true to wrap Maude in a PTY (script/unbuffer)
+        use_pty: false,  # Set to true to wrap Maude in a PTY (script/unbuffer)
+        guard: true      # true | false | :required, see ExMaude.Guard
 
   ## Timeouts and worker lifecycle
 
@@ -33,6 +35,14 @@ defmodule ExMaude.Backend.Port do
   process. Maude has no way to cancel an in-flight computation, so a
   timed-out session is in an indeterminate state — reusing it could deliver
   the previous command's response to the next caller.
+
+  ## Interpreter ownership
+
+  The interpreter runs behind `maude_guard` when that helper is built. Closing
+  the port, which also happens when the worker is killed and when the VM goes
+  away in any manner, makes the guard kill the interpreter's process group.
+  Without the guard the worker signals the interpreter's process id when it
+  stops, and nothing ends a busy interpreter once the VM is gone.
 
   Optional `:startup_deadline_ms` is an integer timestamp in this VM's monotonic
   millisecond clock. It caps the whole initial prompt/model-preload sequence;
@@ -46,7 +56,7 @@ defmodule ExMaude.Backend.Port do
   use GenServer
   require Logger
 
-  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Preloads, Telemetry}
+  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Guard, Preloads, Telemetry}
 
   @default_timeout_ms 5_000
   @default_max_response_bytes 16 * 1024 * 1024
@@ -84,6 +94,7 @@ defmodule ExMaude.Backend.Port do
           pending: pending() | nil,
           maude_path: String.t() | nil,
           os_pid: non_neg_integer() | nil,
+          guarded: boolean(),
           max_response_bytes: pos_integer(),
           owner: pid() | nil,
           owner_ref: reference() | nil
@@ -96,6 +107,7 @@ defmodule ExMaude.Backend.Port do
             pending: nil,
             maude_path: nil,
             os_pid: nil,
+            guarded: false,
             max_response_bytes: @default_max_response_bytes,
             owner: nil,
             owner_ref: nil
@@ -189,23 +201,26 @@ defmodule ExMaude.Backend.Port do
     max_response_bytes = response_limit(opts[:max_response_bytes])
 
     case start_before_deadline(maude_path, opts, startup_timeout) do
-      {:ok, port} ->
+      {:ok, port, guarded} ->
         state = %__MODULE__{
           port: port,
           maude_path: maude_path,
           os_pid: port_os_pid(port),
+          guarded: guarded,
           max_response_bytes: max_response_bytes,
           owner: owner,
           owner_ref: if(owner, do: Process.monitor(owner))
         }
 
         # Untrappable exits can skip terminate/2, including during startup.
-        guard_os_process(self(), state.os_pid, state.owner)
+        # A guarded interpreter ends when the port closes with its worker, so
+        # only an unguarded one needs its process id signalled.
+        guard_os_process(self(), if(guarded, do: nil, else: state.os_pid), state.owner)
 
         case become_ready(state, preload_modules, startup_timeout) do
           {:ok, state} ->
             remember_preloads(opts, pool, preload_modules)
-            emit_telemetry(:start, %{maude_path: maude_path})
+            emit_telemetry(:start, %{maude_path: maude_path, guarded: guarded})
             {:ok, state}
 
           {:error, reason} ->
@@ -409,13 +424,18 @@ defmodule ExMaude.Backend.Port do
       end
     end
 
-    kill_os_process(state.os_pid)
+    # Closing the port is the whole request to a guard, which then kills the
+    # interpreter's process group. Its process id is never signalled: killing
+    # the guard itself would leave the interpreter behind.
+    if state.guarded,
+      do: Guard.await_exit(state.os_pid),
+      else: kill_os_process(state.os_pid)
   end
 
-  # A wedged Maude (e.g. mid-infinite-rewrite) never reads the `quit`, and
-  # Port.close/1 does not signal the OS process — without this a timed-out
-  # command would leak a CPU-pegged interpreter. In PTY mode the pid is the
-  # wrapper's; killing it tears down its PTY and Maude with it.
+  # Without a guard: a wedged Maude (e.g. mid-infinite-rewrite) never reads
+  # the `quit`, and Port.close/1 does not signal the OS process — without this
+  # a timed-out command would leak a CPU-pegged interpreter. In PTY mode the
+  # pid is the wrapper's; killing it tears down its PTY and Maude with it.
   defp guard_os_process(worker, os_pid, owner) do
     spawn(fn ->
       ref = Process.monitor(worker)
@@ -470,27 +490,32 @@ defmodule ExMaude.Backend.Port do
     maude_executable = find_executable(maude_path)
     use_pty = Keyword.get(opts, :use_pty, Application.get_env(:ex_maude, :use_pty, false))
 
-    {wrapper_executable, wrapper_args} =
-      resolve_launcher(use_pty, :os.type(), maude_executable)
+    {executable, args} = resolve_launcher(use_pty, :os.type(), maude_executable)
 
-    try do
-      port =
-        Port.open(
-          {:spawn_executable, wrapper_executable},
-          [
-            :binary,
-            :exit_status,
-            :use_stdio,
-            :stderr_to_stdout,
-            {:args, wrapper_args},
-            :stream
-          ]
-        )
-
-      {:ok, port}
-    rescue
-      e -> {:error, e}
+    case Guard.wrap(executable, args, opts) do
+      {:ok, launcher, guarded} -> open_port(launcher, guarded)
+      {:error, {:spawn, reason}} -> {:error, %ErlangError{original: reason}}
+      {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp open_port({executable, args}, guarded) do
+    port =
+      Port.open(
+        {:spawn_executable, executable},
+        [
+          :binary,
+          :exit_status,
+          :use_stdio,
+          :stderr_to_stdout,
+          {:args, args},
+          :stream
+        ]
+      )
+
+    {:ok, port, guarded}
+  rescue
+    e -> {:error, e}
   end
 
   @doc false

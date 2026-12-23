@@ -85,7 +85,7 @@ fn last_spawned_pid() -> u32 {
 /// Start a new Maude subprocess owned by the calling process.
 #[rustler::nif(schedule = "DirtyIo")]
 fn start(env: Env, maude_path: String) -> NifResult<ResourceArc<MaudeProcess>> {
-    start_process(env, &maude_path, STARTUP_TIMEOUT_MS, None)
+    start_process(env, &maude_path, None, STARTUP_TIMEOUT_MS, None)
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
@@ -94,7 +94,7 @@ fn start_with_timeout(
     maude_path: String,
     startup_timeout_ms: u64,
 ) -> NifResult<ResourceArc<MaudeProcess>> {
-    start_process(env, &maude_path, startup_timeout_ms, None)
+    start_process(env, &maude_path, None, startup_timeout_ms, None)
 }
 
 /// Start before an absolute `System.monotonic_time(:millisecond)` deadline.
@@ -107,17 +107,40 @@ fn start_before(
     deadline_ms: i64,
 ) -> NifResult<ResourceArc<MaudeProcess>> {
     let remaining = remaining_until(deadline_ms)?;
-    start_process(env, &maude_path, startup_timeout_ms, Some(remaining))
+    start_process(env, &maude_path, None, startup_timeout_ms, Some(remaining))
+}
+
+/// Start behind `maude_guard`, which ends the interpreter and its descendants
+/// when this library releases it and when the VM goes away in any other way.
+/// `maude_path` has to name the executable itself. `deadline_ms` is as for
+/// `start_before`, or `nil`.
+#[rustler::nif(schedule = "DirtyIo")]
+fn start_guarded(
+    env: Env,
+    guard_path: String,
+    maude_path: String,
+    startup_timeout_ms: u64,
+    deadline_ms: Option<i64>,
+) -> NifResult<ResourceArc<MaudeProcess>> {
+    let remaining = deadline_ms.map(remaining_until).transpose()?;
+    start_process(
+        env,
+        &maude_path,
+        Some(&guard_path),
+        startup_timeout_ms,
+        remaining,
+    )
 }
 
 fn start_process(
     env: Env,
     maude_path: &str,
+    guard: Option<&str>,
     timeout_ms: u64,
     remaining: Option<Duration>,
 ) -> NifResult<ResourceArc<MaudeProcess>> {
     let deadline = Deadline::new(timeout_ms, remaining).map_err(term_error)?;
-    let interpreter = Interpreter::spawn(maude_path).map_err(term_error)?;
+    let interpreter = Interpreter::spawn(maude_path, guard).map_err(term_error)?;
     let resource = ResourceArc::new(MaudeProcess(interpreter));
 
     // Watch the owner before the first wait, so its death also ends startup.

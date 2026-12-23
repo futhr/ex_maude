@@ -36,7 +36,11 @@ impl Script {
     }
 
     fn spawn(&self) -> Result<Interpreter, ProcessError> {
-        Interpreter::spawn(self.0.to_str().unwrap())
+        Interpreter::spawn(self.0.to_str().unwrap(), None)
+    }
+
+    fn spawn_guarded(&self, guard: &str) -> Result<Interpreter, ProcessError> {
+        Interpreter::spawn(self.0.to_str().unwrap(), Some(guard))
     }
 }
 
@@ -205,7 +209,7 @@ fn a_failed_thread_never_leaves_an_unowned_child() {
 #[test]
 fn a_failed_spawn_returns_its_reservation() {
     let _serial = serial();
-    assert!(Interpreter::spawn("/nonexistent/maude").is_err());
+    assert!(Interpreter::spawn("/nonexistent/maude", None).is_err());
     eventually("the reservation", || status() == (0, 0));
 }
 
@@ -234,6 +238,95 @@ fn a_descendant_holding_the_pipe_stays_counted_until_it_exits() {
     assert!(!interpreter.cleaned());
     assert_eq!(status(), (1, 1));
     eventually("cleanup", || interpreter.cleaned());
+}
+
+/// `priv/maude_guard`, which the C build puts there. `None` skips the guarded
+/// tests where no C compiler built it.
+fn built_guard() -> Option<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../priv/maude_guard");
+    if !path.is_file() {
+        eprintln!("skipped: {} is not built", path.display());
+        return None;
+    }
+    Some(path.to_str().unwrap().to_owned())
+}
+
+fn children_of(pid: u32) -> Vec<u32> {
+    let output = Command::new("pgrep")
+        .args(["-P", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_guarded_interpreter_answers_and_is_ended_by_release() {
+    let Some(guard) = built_guard() else { return };
+    let _serial = serial();
+    let script = Script::new("guarded", ECHO);
+    let interpreter = script.spawn_guarded(&guard).unwrap();
+    interpreter.await_prompt(within(5000), LIMIT).unwrap();
+    assert_eq!(
+        interpreter
+            .execute("hello".into(), within(5000), LIMIT)
+            .unwrap(),
+        "got:hello"
+    );
+
+    let guard_pid = interpreter.pid().unwrap();
+    let program = children_of(guard_pid);
+    assert_eq!(program.len(), 1);
+
+    interpreter.release();
+    eventually("cleanup", || interpreter.cleaned());
+    assert!(!process_exists(guard_pid));
+    assert!(!process_exists(program[0]));
+    assert_eq!(status(), (0, 0));
+}
+
+#[test]
+fn release_ends_a_guarded_tree_that_ignores_its_input() {
+    let Some(guard) = built_guard() else { return };
+    let _serial = serial();
+    // The program and its child both ignore SIGTERM and never read.
+    let script = Script::new(
+        "guarded_tree",
+        "trap '' TERM; sleep 30 & printf 'Maude> '; while :; do sleep 30; done",
+    );
+    let interpreter = script.spawn_guarded(&guard).unwrap();
+    interpreter.await_prompt(within(5000), LIMIT).unwrap();
+
+    let guard_pid = interpreter.pid().unwrap();
+    let program = children_of(guard_pid);
+    assert_eq!(program.len(), 1);
+    let mut tree = children_of(program[0]);
+    assert!(!tree.is_empty());
+    tree.push(program[0]);
+    tree.push(guard_pid);
+
+    let released = Instant::now();
+    interpreter.release();
+    eventually("cleanup", || interpreter.cleaned());
+    assert!(released.elapsed() < Duration::from_secs(2));
+    for pid in tree {
+        assert!(!process_exists(pid), "process {pid} outlived the release");
+    }
+    assert_eq!(status(), (0, 0));
+}
+
+#[test]
+fn a_guarded_spawn_reports_a_missing_program_like_a_direct_one() {
+    let Some(guard) = built_guard() else { return };
+    let _serial = serial();
+    let error = Interpreter::spawn("/nonexistent/maude", Some(&guard)).err();
+    assert!(matches!(
+        error,
+        Some(ProcessError::Read(ReadError::Io(message))) if message.starts_with("spawn failed")
+    ));
+    eventually("the reservation", || status() == (0, 0));
 }
 
 #[test]

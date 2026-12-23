@@ -16,6 +16,14 @@ defmodule ExMaude.Backend.CNode do
     * More complex deployment (native dependency)
     * Requires Erlang distribution (epmd must be running)
 
+  ## Bridge and interpreter ownership
+
+  The bridge's port is its lifeline. When the port closes, because the worker
+  stopped or was killed or because the VM is gone, the bridge kills Maude's
+  process group and exits, also in the middle of a command. It watches the
+  distribution connection in the same way and answers the node's ticks while a
+  command runs, so a command may take longer than the tick time.
+
   ## Requirements
 
   The C-Node bridge binary must be compiled:
@@ -38,7 +46,7 @@ defmodule ExMaude.Backend.CNode do
   use GenServer
   require Logger
 
-  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Parser, Preloads, Telemetry}
+  alias ExMaude.{Binary, Command, Config, Dispatch, Error, Guard, Parser, Preloads, Telemetry}
 
   @default_timeout 30_000
   @default_max_response_bytes 16 * 1024 * 1024
@@ -138,7 +146,8 @@ defmodule ExMaude.Backend.CNode do
       {:ok, state} ->
         Preloads.mark_loaded(pool, preload_modules)
         schedule_health_check()
-        emit_telemetry(:start, %{maude_path: maude_path})
+        # The bridge ends Maude with the VM by itself; see ExMaude.Guard.
+        emit_telemetry(:start, %{maude_path: maude_path, guarded: true})
         {:ok, state}
 
       {:error, reason, state} ->
@@ -294,7 +303,6 @@ defmodule ExMaude.Backend.CNode do
 
           true = Port.command(port, cookie_frame)
           {:os_pid, os_pid} = Port.info(port, :os_pid)
-          guard_bridge(self(), os_pid)
 
           {:ok,
            %{
@@ -305,28 +313,6 @@ defmodule ExMaude.Backend.CNode do
            }}
         end
     end
-  end
-
-  # A killed worker skips terminate/2, and the bridge does not notice that its
-  # port closed. Without this it would run, with Maude, until the VM stops.
-  # Every other exit has run terminate/2, which stops the bridge and waits for
-  # it; signalling again could reach an unrelated process with a reused id.
-  defp guard_bridge(worker, os_pid) do
-    spawn(fn ->
-      ref = Process.monitor(worker)
-
-      receive do
-        {:DOWN, ^ref, :process, ^worker, :killed} -> signal_bridge(os_pid)
-        {:DOWN, ^ref, :process, ^worker, _} -> :ok
-      end
-    end)
-  end
-
-  defp signal_bridge(os_pid) do
-    System.cmd("kill", ["-TERM", Integer.to_string(os_pid)], stderr_to_stdout: true)
-    :ok
-  rescue
-    _ -> :ok
   end
 
   @doc false
@@ -354,7 +340,7 @@ defmodule ExMaude.Backend.CNode do
             operation,
             request.budget,
             state.max_response_bytes,
-            %{caller: caller, parent: parent()}
+            %{caller: caller, parent: parent(), port: state.port}
           )
 
         Process.demonitor(caller, [:flush])
@@ -439,6 +425,7 @@ defmodule ExMaude.Backend.CNode do
     ref = make_ref()
     caller = watch[:caller]
     parent = watch[:parent]
+    port = watch[:port]
 
     try do
       send(
@@ -450,6 +437,8 @@ defmodule ExMaude.Backend.CNode do
         {^ref, response} -> normalize_response(response, timeout, max_response_bytes)
         {:DOWN, ^caller, :process, _, _} -> {:error, :caller_lost}
         {:EXIT, ^parent, reason} when is_pid(parent) -> {:error, {:stopping, reason}}
+        # The bridge is gone, so no reply can come.
+        {^port, {:exit_status, status}} when is_port(port) -> {:error, Error.crash(status)}
       after
         timeout + @reply_grace ->
           {:error, Error.timeout(timeout)}
@@ -617,20 +606,22 @@ defmodule ExMaude.Backend.CNode do
     end
   end
 
+  # The bridge ends Maude's process group and then itself when it is asked to
+  # stop, and also when its port closes, which is what happens if this worker
+  # is killed. Its process id is never signalled.
   defp cleanup_cnode(state) do
     if state.connected, do: send({:any, state.cnode_name}, :stop)
 
-    if state.os_pid do
-      signal_bridge(state.os_pid)
-      wait_for_os_exit(state.os_pid, 200)
-    end
+    if state.port && Port.info(state.port) do
+      exited = state.connected and bridge_exited?(state.port, 1_000)
 
-    if state.port do
       try do
         Port.close(state.port)
       rescue
         ArgumentError -> :ok
       end
+
+      unless exited, do: Guard.await_exit(state.os_pid)
     end
 
     :ok
@@ -638,16 +629,11 @@ defmodule ExMaude.Backend.CNode do
     _ -> :ok
   end
 
-  defp wait_for_os_exit(_, 0), do: :ok
-
-  defp wait_for_os_exit(os_pid, attempts) do
-    case System.cmd("kill", ["-0", Integer.to_string(os_pid)], stderr_to_stdout: true) do
-      {_, 0} ->
-        Process.sleep(10)
-        wait_for_os_exit(os_pid, attempts - 1)
-
-      _ ->
-        :ok
+  defp bridge_exited?(port, timeout) do
+    receive do
+      {^port, {:exit_status, _}} -> true
+    after
+      timeout -> false
     end
   end
 

@@ -5,6 +5,22 @@ defmodule ExMaude.BuildRegressionTest do
   @project_file Path.expand("../../mix.exs", __DIR__)
   @makefile Path.expand("../../c_src/Makefile", __DIR__)
   @check_file Path.expand("../../.check.exs", __DIR__)
+  @guard_sources ~w(maude_guard.c maude_child.h)
+  @no_c_toolchain is_nil(System.find_executable("cc")) or is_nil(System.find_executable("make"))
+
+  # A copy of c_src with the real guard and an empty bridge.
+  defp copy_sources(dir) do
+    source_dir = Path.join(dir, "c_src")
+    File.mkdir!(source_dir)
+    File.cp!(@makefile, Path.join(source_dir, "Makefile"))
+
+    for file <- @guard_sources do
+      File.cp!(Path.join(Path.dirname(@makefile), file), Path.join(source_dir, file))
+    end
+
+    File.write!(Path.join(source_dir, "maude_bridge.c"), "int main(void) { return 0; }\n")
+    source_dir
+  end
 
   test "a clean checkout retains the C-Node gate before the bridge is built", %{tmp_dir: dir} do
     File.mkdir!(Path.join(dir, "c_src"))
@@ -49,32 +65,54 @@ defmodule ExMaude.BuildRegressionTest do
     end
   end
 
-  @tag skip: is_nil(System.find_executable("cc")) or is_nil(System.find_executable("make"))
+  @tag skip: @no_c_toolchain
+  test "the guard builds and runs without erl_interface", %{tmp_dir: dir} do
+    source_dir = copy_sources(dir)
+
+    # An Erlang that has no erl_interface, ahead of the real one.
+    bin = Path.join(dir, "bin")
+    File.mkdir!(bin)
+    File.write!(Path.join(bin, "erl"), "#!/bin/sh\nexit 1\n")
+    File.chmod!(Path.join(bin, "erl"), 0o755)
+
+    {output, status} =
+      System.cmd("make", ["all"],
+        cd: source_dir,
+        stderr_to_stdout: true,
+        env: [{"CC", "cc"}, {"PATH", bin <> ":" <> System.fetch_env!("PATH")}]
+      )
+
+    assert status == 0, output
+    assert output =~ "erl_interface library not found"
+    refute File.exists?(Path.join(dir, "priv/maude_bridge"))
+
+    guard = Path.join(dir, "priv/maude_guard")
+    assert {:ok, ^guard} = ExMaude.Guard.launcher(guard: :required, guard_path: guard)
+  end
+
+  @tag skip: @no_c_toolchain
   test "Makefile changes invalidate an otherwise current C build", %{tmp_dir: dir} do
-    source_dir = Path.join(dir, "c_src")
-    File.mkdir!(source_dir)
-    File.cp!(@makefile, Path.join(source_dir, "Makefile"))
-    File.write!(Path.join(source_dir, "maude_bridge.c"), "int main(void) { return 0; }\n")
+    source_dir = copy_sources(dir)
 
     {output, status} =
       System.cmd("make", ["all"], cd: source_dir, stderr_to_stdout: true, env: [{"CC", "cc"}])
 
     assert status == 0, output
-    assert File.regular?(Path.join(dir, "priv/maude_bridge"))
+    assert File.regular?(Path.join(dir, "priv/maude_guard"))
 
-    assert {_, 0} =
-             System.cmd("make", ["-q", "../priv/maude_bridge"],
-               cd: source_dir,
-               stderr_to_stdout: true
-             )
+    # Without erl_interface only the guard is built.
+    bridge? = File.regular?(Path.join(dir, "priv/maude_bridge"))
+    assert bridge? or output =~ "erl_interface library not found"
 
-    object_time = File.stat!(Path.join(source_dir, "maude_bridge.o"), time: :posix).mtime
-    File.touch!(Path.join(source_dir, "Makefile"), object_time + 2)
+    targets = ["../priv/maude_guard"] ++ if(bridge?, do: ["../priv/maude_bridge"], else: [])
+    built = [Path.join(dir, "priv/maude_guard")] ++ Path.wildcard(Path.join(source_dir, "*.o"))
+    query = &System.cmd("make", ["-q", &1], cd: source_dir, stderr_to_stdout: true)
 
-    assert {_, 1} =
-             System.cmd("make", ["-q", "../priv/maude_bridge"],
-               cd: source_dir,
-               stderr_to_stdout: true
-             )
+    for target <- targets, do: assert({_, 0} = query.(target))
+
+    newest = Enum.max(for file <- built, do: File.stat!(file, time: :posix).mtime)
+    File.touch!(Path.join(source_dir, "Makefile"), newest + 2)
+
+    for target <- targets, do: assert({_, 1} = query.(target))
   end
 end

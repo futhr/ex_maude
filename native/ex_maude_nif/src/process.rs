@@ -1,15 +1,26 @@
 //! Ownership of one Maude child and its I/O threads, independent of the BEAM.
 //!
 //! Every interpreter reserves a cleanup thread *before* its child is spawned.
-//! Releasing the interpreter kills the child and hands it, with the reader and
+//! Releasing the interpreter ends the child and hands it, with the reader and
 //! writer handles, to that thread. Release therefore never waits or creates a
 //! thread, which makes it safe in a resource destructor, and unfinished
 //! cleanup always has an owner that is still counted by [`status`].
+//!
+//! The child is normally `maude_guard`, which runs Maude in a process group of
+//! its own. The guard's standard error is the read end of a pipe that only
+//! this library holds open and never writes to. Closing it is the only request
+//! the guard needs: it kills Maude's whole group and exits. The kernel closes
+//! it as well when the VM dies in any way, so nothing has to run for an
+//! interpreter to be ended, and no process id is ever signalled.
 
 use crate::response::{self, ReadError, ReaderMsg};
 use crossbeam_channel::{bounded, select, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::convert::Infallible;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -20,6 +31,11 @@ const READER_BUF_SIZE: usize = 4096;
 const READER_CHANNEL_CAPACITY: usize = 64;
 const MAX_REAP_PAUSE: Duration = Duration::from_millis(50);
 
+const MAUDE_ARGS: [&str; 4] = ["-no-banner", "-no-wrap", "-no-advise", "-interactive"];
+
+/// One spawn at a time: where a pipe cannot be created close-on-exec in one
+/// step, a concurrent spawn could otherwise hand a lifeline to a stranger.
+static SPAWNING: Mutex<()> = Mutex::new(());
 static LAST_SPAWNED_PID: AtomicU32 = AtomicU32::new(0);
 static OWNED: AtomicUsize = AtomicUsize::new(0);
 static CLEANING: AtomicUsize = AtomicUsize::new(0);
@@ -113,6 +129,12 @@ impl Drop for Admission {
 /// leak that error into the following command's response.
 pub struct Interpreter {
     child: Mutex<Option<Child>>,
+    /// The guard ends the interpreter when this closes. `None` without a guard.
+    lifeline: Mutex<Option<os_pipe::PipeWriter>>,
+    /// Whether the child is a guard. Fixed at spawn: two releases can overlap,
+    /// and the one that finds the lifeline already taken must not conclude
+    /// that the child may be signalled by process id.
+    guarded: bool,
     writer: Mutex<Option<Sender<WriteRequest>>>,
     /// Dropping this wakes a reader that is blocked on a full output channel.
     cancel: Mutex<Option<Sender<Infallible>>>,
@@ -127,23 +149,55 @@ pub struct Interpreter {
 impl Interpreter {
     /// Spawns the child and its threads. The caller still has to wait for the
     /// first prompt with [`Interpreter::await_prompt`].
-    pub fn spawn(maude_path: &str) -> Result<Self, ProcessError> {
+    ///
+    /// With `guard`, the path of `maude_guard`, the interpreter runs behind it
+    /// and `maude_path` has to name the executable itself. Without one, Maude
+    /// is the direct child and is signalled by process id on release.
+    pub fn spawn(maude_path: &str, guard: Option<&str>) -> Result<Self, ProcessError> {
         let admission = Admission::request()?;
         let (cleanup, cleaned) = spawn_cleanup_owner(admission)?;
+        let spawning = lock(&SPAWNING);
 
         let (output_reader, output_writer) =
             os_pipe::pipe().map_err(|e| io_error(format!("output pipe failed: {e}")))?;
-        let error_writer = output_writer
-            .try_clone()
-            .map_err(|e| io_error(format!("output pipe clone failed: {e}")))?;
 
-        let mut child = Command::new(maude_path)
-            .args(["-no-banner", "-no-wrap", "-no-advise", "-interactive"])
+        let (mut command, lifeline) = match guard {
+            Some(guard) => {
+                // The guard would report a missing program only as an exit code.
+                startable(maude_path)?;
+                let (lifeline_reader, lifeline) =
+                    os_pipe::pipe().map_err(|e| io_error(format!("lifeline pipe failed: {e}")))?;
+                let mut command = Command::new(guard);
+                command
+                    .arg("--lifeline-stderr")
+                    .arg(maude_path)
+                    .stderr(Stdio::from(lifeline_reader));
+                // Out of the VM's group, so that a terminal interrupt meant
+                // for the VM does not end the interpreter.
+                #[cfg(unix)]
+                command.process_group(0);
+                (command, Some(lifeline))
+            }
+            None => {
+                let error_writer = output_writer
+                    .try_clone()
+                    .map_err(|e| io_error(format!("output pipe clone failed: {e}")))?;
+                let mut command = Command::new(maude_path);
+                command.stderr(Stdio::from(error_writer));
+                (command, None)
+            }
+        };
+
+        let spawned = command
+            .args(MAUDE_ARGS)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output_writer))
-            .stderr(Stdio::from(error_writer))
             .spawn()
-            .map_err(|e| io_error(format!("spawn failed: {e}")))?;
+            .map_err(|e| io_error(format!("spawn failed: {e}")));
+        // The command holds this side's copies of the child's descriptors.
+        drop(command);
+        drop(spawning);
+        let mut child = spawned?;
 
         LAST_SPAWNED_PID.store(child.id(), Ordering::Relaxed);
         let stdin = child.stdin.take();
@@ -157,6 +211,8 @@ impl Interpreter {
         // From here on, any early return drops this value and releases the child.
         let interpreter = Self {
             child: Mutex::new(Some(child)),
+            guarded: lifeline.is_some(),
+            lifeline: Mutex::new(lifeline),
             writer: Mutex::new(Some(writer)),
             cancel: Mutex::new(Some(cancel)),
             cleanup: Mutex::new(Some(cleanup)),
@@ -223,6 +279,7 @@ impl Interpreter {
         Ok(output)
     }
 
+    /// The direct child: the guard, or Maude itself without one.
     pub fn pid(&self) -> Option<u32> {
         lock(&self.child).as_ref().map(Child::id)
     }
@@ -233,18 +290,21 @@ impl Interpreter {
             .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 
-    /// Kills the child and hands everything to the cleanup thread. Idempotent,
+    /// Ends the child and hands everything to the cleanup thread. Idempotent,
     /// and never waits for the child or for a thread.
     pub fn release(&self) {
         lock(&self.writer).take();
         lock(&self.cancel).take();
+        // Closing the lifeline is the whole request to a guard.
+        lock(&self.lifeline).take();
 
         let Some(mut child) = lock(&self.child).take() else {
             return;
         };
-        // A child the kernel has already reaped may have lost its PID to an
-        // unrelated process, so only signal one that is still running.
-        if matches!(child.try_wait(), Ok(None)) {
+        // Without a guard the child is signalled by process id. One the kernel
+        // has already reaped may have lost its id to an unrelated process, so
+        // only one that is still running is signalled.
+        if !self.guarded && matches!(child.try_wait(), Ok(None)) {
             let _ = child.kill();
         }
         let threads = std::mem::take(&mut *lock(&self.threads));
@@ -283,6 +343,21 @@ pub fn close_admission() {
 
 pub fn last_spawned_pid() -> u32 {
     LAST_SPAWNED_PID.load(Ordering::Relaxed)
+}
+
+/// Mirrors the errors a direct spawn gives for a program that cannot be run.
+fn startable(path: &str) -> Result<(), ProcessError> {
+    let metadata = std::fs::metadata(path).map_err(|e| io_error(format!("spawn failed: {e}")))?;
+    #[cfg(unix)]
+    let executable = metadata.permissions().mode() & 0o111 != 0;
+    #[cfg(not(unix))]
+    let executable = true;
+
+    if metadata.is_file() && executable {
+        Ok(())
+    } else {
+        Err(io_error(format!("spawn failed: {path} is not executable")))
+    }
 }
 
 /// Every critical section only moves a value, so a poisoned lock still holds
