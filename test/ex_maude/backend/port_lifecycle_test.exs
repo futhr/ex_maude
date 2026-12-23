@@ -345,17 +345,58 @@ defmodule ExMaude.Backend.PortLifecycleTest do
     end
   end
 
-  describe "busy guard" do
-    test "rejects a second command while one is in flight" do
-      pending = %{from: {self(), make_ref()}, ref: make_ref(), timer: make_ref(), timeout: 100}
-      state = %Port{pending: pending}
+  describe "commands that arrive during a command" do
+    # The pool hands a worker to one caller at a time, but a load sent to
+    # every worker also reaches the workers that are checked out.
+    test "wait their turn and receive their own answers" do
+      pid = start_fake_worker()
 
-      assert {:reply, {:error, %Error{type: :busy}}, ^state} =
-               Port.handle_call(
-                 {:execute, "reduce in NAT : 1 .", elem(ExMaude.Dispatch.new(100), 1)},
-                 {self(), make_ref()},
-                 state
-               )
+      # All three are submitted before the first one answers.
+      tasks =
+        for command <- ["slow first", "second", "third"] do
+          task = Task.async(fn -> Port.execute(pid, command, timeout: 5_000) end)
+          Process.sleep(50)
+          {command, task}
+        end
+
+      for {command, task} <- tasks do
+        assert {:ok, text} = Task.await(task)
+        assert text =~ "echo:#{command}"
+      end
+
+      assert Process.alive?(pid)
+    end
+
+    @tag :tmp_dir
+    test "are never written once their deadline has passed", %{tmp_dir: dir} do
+      fake = OSProcess.with_env(dir, @fake_maude, "FAKE_MAUDE_JOURNAL", dir)
+      pid = start_fake_worker(maude_path: fake)
+
+      first = Task.async(fn -> Port.execute(pid, "slow first", timeout: 5_000) end)
+      Process.sleep(50)
+
+      assert {:error, %Error{type: :timeout}} = Port.execute(pid, "late", timeout: 100)
+      assert {:ok, _} = Task.await(first)
+      assert {:ok, _} = Port.execute(pid, "after", timeout: 5_000)
+
+      [journal] = Path.wildcard(Path.join(dir, "*")) -- [fake]
+      written = File.read!(journal)
+      assert written =~ "slow first"
+      assert written =~ "after"
+      refute written =~ "late"
+    end
+
+    test "end with the worker when the command before them fails" do
+      pid = start_fake_worker()
+
+      first = Task.async(fn -> Port.execute(pid, "hang", timeout: 150) end)
+      Process.sleep(50)
+      waiting = Task.async(fn -> Port.execute(pid, "second", timeout: 5_000) end)
+
+      assert {:error, %Error{type: :timeout}} = Task.await(first)
+      # The same report as from a backend whose callers wait in its mailbox.
+      assert {:error, %Error{type: :pool_error} = error} = Task.await(waiting)
+      assert error.message =~ "worker_stopped"
     end
   end
 

@@ -114,6 +114,53 @@ defmodule ExMaude.PoolTest do
     assert {:ok, [:ok]} = Pool.broadcast(fn _ -> :ok end, pool: :broadcast_failure_pool)
   end
 
+  test "a broadcast reaches workers that are busy with a caller's command" do
+    pool = :broadcast_during_commands_pool
+
+    start_maude_pool!(
+      name: pool,
+      worker_module: ExMaude.Backend.Port,
+      pool_size: 2,
+      pool_max_overflow: 0,
+      maude_path: Path.expand("../support/fake_maude.sh", __DIR__)
+    )
+
+    parent = self()
+
+    callers =
+      for n <- 1..2 do
+        Task.async(fn ->
+          Pool.transaction(
+            fn worker ->
+              send(parent, {:holding, worker})
+              ExMaude.Backend.Port.execute(worker, "delay 0.3 caller #{n}", timeout: 5_000)
+            end,
+            pool: pool
+          )
+        end)
+      end
+
+    assert_receive {:holding, first}, 5_000
+    assert_receive {:holding, second}, 5_000
+    assert first != second
+
+    # Every worker is checked out and inside a command. The broadcast's
+    # command waits behind it instead of being refused.
+    assert {:ok, results} =
+             Pool.broadcast(
+               &ExMaude.Backend.Port.execute(&1, "broadcast", timeout: 5_000),
+               pool: pool
+             )
+
+    assert [{:ok, "\"echo:broadcast .\""}, {:ok, "\"echo:broadcast .\""}] = results
+
+    for {caller, n} <- Enum.with_index(callers, 1) do
+      assert {:ok, answer} = Task.await(caller, 5_000)
+      assert answer =~ "caller"
+      assert n in 1..2
+    end
+  end
+
   test "checkout telemetry completes before executing the transaction" do
     name = :checkout_telemetry_pool
 

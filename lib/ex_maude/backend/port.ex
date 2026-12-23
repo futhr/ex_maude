@@ -36,6 +36,11 @@ defmodule ExMaude.Backend.Port do
   timed-out session is in an indeterminate state — reusing it could deliver
   the previous command's response to the next caller.
 
+  A command that arrives while another one runs waits its turn. The pool hands
+  a worker to one caller at a time, but a load that is sent to every worker
+  also reaches the checked-out ones. The waiting command's deadline keeps
+  running, and a command whose deadline passes before its turn is never sent.
+
   ## Interpreter ownership
 
   The interpreter runs behind `maude_guard` when that helper is built. Closing
@@ -92,6 +97,7 @@ defmodule ExMaude.Backend.Port do
           buffer_size: non_neg_integer(),
           scan_tail: binary(),
           pending: pending() | nil,
+          waiting: :queue.queue({term(), GenServer.from(), integer()}),
           maude_path: String.t() | nil,
           os_pid: non_neg_integer() | nil,
           guarded: boolean(),
@@ -105,6 +111,7 @@ defmodule ExMaude.Backend.Port do
             buffer_size: 0,
             scan_tail: "",
             pending: nil,
+            waiting: :queue.new(),
             maude_path: nil,
             os_pid: nil,
             guarded: false,
@@ -266,10 +273,14 @@ defmodule ExMaude.Backend.Port do
     end
   end
 
-  def handle_call({:execute, _, _}, _, state) do
-    # Unreachable through the pool (a worker serves one checked-out caller at
-    # a time) but a direct caller could race the in-flight command.
-    {:reply, {:error, Error.new(:busy, "another command is already in flight")}, state}
+  def handle_call({:execute, _, _} = call, from, state) do
+    # A command is in flight, so this one waits its turn, as it would in the
+    # mailbox of a backend that blocks during a command. The pool hands a
+    # worker to one caller at a time, but a load sent to every worker also
+    # reaches the workers that are checked out. The caller's deadline keeps
+    # running while it waits and is checked again when its turn comes.
+    queued = {call, from, System.monotonic_time(:millisecond)}
+    {:noreply, %{state | waiting: :queue.in(queued, state.waiting)}}
   end
 
   def handle_call(:alive?, _, state) do
@@ -396,12 +407,37 @@ defmodule ExMaude.Backend.Port do
         response = parse_response(raw)
         reply_to_pending(pending, response)
         Dispatch.completed(:port, Dispatch.result_outcome(response), measurements)
-        {:noreply, reset_response(%{state | pending: nil})}
+        next_command(reset_response(%{state | pending: nil}))
 
       {:error, outcome} ->
         reply_to_pending(pending, Dispatch.unseen(pending.request))
         Dispatch.completed(:port, outcome, measurements)
         {:stop, {:shutdown, outcome}, reset_response(%{state | pending: nil})}
+    end
+  end
+
+  # Starts the command that has waited longest, if any. One that was refused,
+  # because its deadline passed or its caller is gone, makes room for the next.
+  defp next_command(%{pending: nil} = state) do
+    case :queue.out(state.waiting) do
+      {:empty, _} ->
+        {:noreply, state}
+
+      {{:value, {{:execute, command, request}, from, queued_at}}, waiting} ->
+        waited = System.monotonic_time(:millisecond) - queued_at
+        call = {:execute, command, Dispatch.waited(request, from, waited)}
+
+        case handle_call(call, from, %{state | waiting: waiting}) do
+          {:reply, reply, state} ->
+            GenServer.reply(from, reply)
+            next_command(state)
+
+          {:noreply, %{pending: nil} = state} ->
+            next_command(state)
+
+          {:noreply, state} ->
+            {:noreply, state}
+        end
     end
   end
 

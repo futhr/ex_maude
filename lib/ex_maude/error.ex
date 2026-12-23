@@ -12,7 +12,7 @@ defmodule ExMaude.Error do
     * `:syntax_error` - Invalid Maude syntax
     * `:timeout` - Operation timed out
     * `:response_too_large` - Backend output exceeded the configured ceiling
-    * `:busy` - Worker already has a command in flight
+    * `:busy` - The interpreter's input pipe is full
     * `:maude_crash` - Maude process crashed
     * `:file_not_found` - File doesn't exist
     * `:load_error` - Failed to load a module

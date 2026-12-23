@@ -212,6 +212,10 @@ caller died. `ExMaude.Maude` then runs the command on another worker, inside the
 same wait for a worker. It never repeats a command that may have reached Maude:
 a worker that was killed or crashed returns a `:pool_error`.
 
+A Port worker that receives a command while it runs another one queues it. This
+happens when `load_file/2` or `load_module/2`, which reach every worker, meet a
+command on a checked-out worker. The queued command's deadline keeps running.
+
 ### When the VM goes away
 
 Stopping a pool waits for its workers, for up to 6.5 seconds. An orderly VM stop

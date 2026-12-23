@@ -165,8 +165,10 @@ defmodule ExMaude.Pool do
   Broadcasts a function to every worker currently owned by the pool.
 
   Useful for operations that need to affect all Maude sessions, such as
-  loading a module. Checked-out workers are included; any worker that cannot
-  perform the operation reports an error in its result slot.
+  loading a module. Checked-out workers are included. A command sent to a
+  worker that is inside another command waits for it, within its own timeout.
+  A worker that cannot perform the operation reports an error in its result
+  slot.
 
   ## Examples
 

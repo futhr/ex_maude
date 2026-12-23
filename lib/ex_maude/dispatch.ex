@@ -151,6 +151,9 @@ defmodule ExMaude.Dispatch do
   # Admits a request with its budget narrowed to the time that is left.
   @spec admit(request(), GenServer.from()) ::
           {:ok, request()} | {:error, :dispatch_expired | :caller_lost}
+  def admit(%{budget: budget}, {caller, _}) when node(caller) != node() and budget <= 0,
+    do: {:error, :dispatch_expired}
+
   def admit(request, {caller, _}) when node(caller) != node() do
     # Monotonic clocks are not comparable between nodes.
     now = System.monotonic_time(:millisecond)
@@ -167,6 +170,17 @@ defmodule ExMaude.Dispatch do
       true -> {:ok, %{request | budget: remaining}}
     end
   end
+
+  @doc false
+  # Charges a request for the time it waited inside a worker before its turn.
+  # A local request carries an expiry that counts the wait already. One from
+  # another node has only its budget, because monotonic clocks are not
+  # comparable between nodes.
+  @spec waited(request(), GenServer.from(), integer()) :: request()
+  def waited(request, {caller, _}, waited_ms) when node(caller) != node(),
+    do: %{request | budget: max(request.budget - max(waited_ms, 0), 0)}
+
+  def waited(request, _, _), do: request
 
   @doc false
   # Whether the caller can still observe a result that is ready now. If not,
