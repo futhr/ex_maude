@@ -254,7 +254,45 @@ defmodule ExMaude.PoolTest do
     end
   end
 
+  defmodule StartingWorker do
+    @moduledoc false
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    @impl GenServer
+    def init(opts) do
+      send(opts[:observer], {:starting, self()})
+      receive do: (:ready -> {:ok, nil})
+    end
+  end
+
   describe "shutdown" do
+    @tag capture_log: true
+    test "an overflow worker blocked in init cannot prevent a clean restart" do
+      name = :blocked_overflow_pool
+
+      spec =
+        Pool.child_spec(
+          name: name,
+          worker_module: StartingWorker,
+          observer: self(),
+          pool_size: 0,
+          pool_max_overflow: 1
+        )
+
+      start_supervised!(spec)
+      pool = Process.whereis(name)
+      checkout = Task.async(fn -> Pool.checkout(pool: name, timeout: 10_000) end)
+      assert_receive {:starting, worker}, 1_000
+
+      assert :ok = stop_supervised(name)
+      refute Process.alive?(pool)
+      refute Process.alive?(worker)
+      assert {:error, %Error{type: :pool_error}} = Task.await(checkout)
+      assert is_pid(start_supervised!(spec))
+    end
+
     defp workers(pool) do
       for {_, pid, _, _} <- GenServer.call(pool, :get_all_workers), is_pid(pid), do: pid
     end

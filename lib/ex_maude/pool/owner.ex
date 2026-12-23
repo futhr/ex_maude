@@ -1,13 +1,8 @@
 defmodule ExMaude.Pool.Owner do
   @moduledoc false
 
-  # Owns a poolboy pool so that stopping it is synchronous.
-  #
-  # Poolboy signals its worker supervisor and exits without waiting. A VM that
-  # is shutting down can then halt before the workers have cleaned up, and an
-  # interpreter that is busy with a command keeps running with no owner. This
-  # process stops the pool and returns only once the pool, its supervisor and
-  # every worker are gone.
+  # Poolboy signals its worker supervisor and exits without waiting for it.
+  # Keep the application alive until that supervisor has stopped its children.
 
   use GenServer
 
@@ -28,42 +23,64 @@ defmodule ExMaude.Pool.Owner do
     Process.flag(:trap_exit, true)
 
     case :poolboy.start_link(pool_config, worker_opts) do
-      {:ok, pool} -> {:ok, pool}
-      {:error, reason} -> {:stop, reason}
+      {:ok, pool} ->
+        [supervisor] = children(pool)
+        {:ok, {pool, supervisor}}
+
+      {:error, reason} ->
+        {:stop, reason}
     end
   end
 
   @impl GenServer
-  def handle_info({:EXIT, pool, reason}, pool), do: {:stop, reason, nil}
-  def handle_info(_, pool), do: {:noreply, pool}
+  def handle_info({:EXIT, pool, reason}, {pool, _} = state), do: {:stop, reason, state}
+  def handle_info(_, state), do: {:noreply, state}
 
   @impl GenServer
-  def terminate(_, nil), do: :ok
-
-  def terminate(_, pool) do
-    # The pool links its supervisor and every worker. The supervisor exits
-    # last, after a worker that was still starting.
-    watched = for pid <- [pool | linked(pool)], pid != self(), do: Process.monitor(pid)
-
-    # This process is the pool's parent, so the pool runs its own shutdown.
+  def terminate(_, {pool, supervisor}) do
+    refs = Enum.map([pool, supervisor], &Process.monitor/1)
     Process.exit(pool, :shutdown)
-    await(watched, System.monotonic_time(:millisecond) + @worker_wait_ms)
+    await(refs, System.monotonic_time(:millisecond) + @worker_wait_ms, {pool, supervisor})
   end
 
-  defp linked(pool) do
-    case Process.info(pool, :links) do
-      {:links, links} -> Enum.filter(links, &is_pid/1)
-      nil -> []
+  # A pool links to its workers as well as their supervisor. Only follow
+  # parent links so an unrelated process linked to the pool is never killed.
+  defp children(pid) do
+    case Process.info(pid, :links) do
+      {:links, links} ->
+        for child <- links,
+            is_pid(child),
+            node(child) == node(),
+            child != self(),
+            Process.info(child, :parent) == {:parent, pid},
+            do: child
+
+      nil ->
+        []
     end
   end
 
-  defp await([], _), do: :ok
+  defp await([], _, _), do: :ok
 
-  defp await(watched, deadline) do
+  defp await(refs, deadline, state) do
     receive do
-      {:DOWN, ref, :process, _, _} -> await(List.delete(watched, ref), deadline)
+      {:DOWN, ref, :process, _, _} -> await(List.delete(refs, ref), deadline, state)
     after
-      max(deadline - System.monotonic_time(:millisecond), 0) -> :ok
+      max(deadline - System.monotonic_time(:millisecond), 0) -> force_stop(state)
     end
+  end
+
+  # During overflow startup both poolboy and its supervisor can be blocked
+  # in start_link. The new worker is already linked to the supervisor.
+  defp force_stop({pool, supervisor}) do
+    stop_and_wait(pool)
+    Enum.each(children(supervisor), &stop_and_wait/1)
+    stop_and_wait(supervisor)
+  end
+
+  defp stop_and_wait(pid) do
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    receive do: ({:DOWN, ^ref, :process, ^pid, _} -> :ok)
   end
 end
