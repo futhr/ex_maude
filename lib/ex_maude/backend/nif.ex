@@ -1,65 +1,37 @@
 defmodule ExMaude.Backend.NIF do
   @moduledoc """
-  NIF-based backend for ExMaude using Rustler.
+  Drives a Maude subprocess from a Rustler NIF.
 
-  Manages a Maude subprocess from Rust, communicating via stdin/stdout pipes
-  through dedicated reader threads. It avoids an Erlang Port or distribution
-  hop, but should be benchmarked with the caller's own workload. Like any NIF,
-  the native extension shares the BEAM's OS process.
+  Maude runs in a separate process. The Rust library runs inside the BEAM,
+  so a native crash can terminate the VM. Each command occupies one dirty I/O
+  scheduler while waiting for Maude. These schedulers also serve file I/O.
+  Check `:erlang.system_info(:dirty_io_schedulers)` and measure contention
+  across all pools before choosing this backend.
 
-  ## Features
-
-    * Per-command deadlines that include time spent waiting for the worker and
-      for a scheduler; an expired command is never sent to Maude
-    * Waits for Maude on the `DirtyIo` schedulers; stopping never waits there
-    * Cleanup threads reserved before each interpreter starts
-    * Structured error returns (`:timeout`, `:eof`, `:io_error`, `:lock_poisoned`)
-
-  ## Trade-offs
-
-    * **No process isolation** — a segfault in the NIF crashes the BEAM.
-      Rustler wraps NIF entry points in `std::panic::catch_unwind`, so a
-      Rust `panic!` becomes an Elixir exception; segfaults from `unsafe`
-      code are still fatal.
-    * More complex deployment than the Port backend.
-    * **Shared schedulers** — each running command occupies one dirty I/O
-      scheduler until it finishes. The VM has ten by default and also uses them
-      for file operations, so enough long commands delay unrelated file I/O.
-      Port does not have this cost. Prefer Port unless you measured a benefit.
+  The command deadline includes the worker queue and the wait for a dirty
+  scheduler. Rust checks the deadline again before writing to Maude.
 
   ## Shutdown and upgrades
 
-  An interpreter belongs to its worker and is ended when the worker exits,
-  including a forced exit. Stop the pools, then call `drain/1` to wait until
-  every child has been reaped.
+  Each interpreter has a cleanup thread that can run even when all dirty I/O
+  schedulers are occupied. Stop the pools before calling `drain/1`. Draining
+  closes admission for the rest of the VM's lifetime. See `ExMaude.Guard` for
+  cleanup on abrupt VM exit.
 
-  The interpreter runs behind `maude_guard` when that helper is built, which
-  also ends it, and every process it started, when the VM halts, crashes or is
-  killed. See `ExMaude.Guard` and its `:guard` option.
+  Deploy native library upgrades by restarting the VM. In-place upgrades
+  and purging the NIF modules while the VM runs are unsupported.
 
-  Native code cannot be upgraded in place. Replace the VM to deploy a new
-  version, and never purge the backend's modules in a running one.
+  ## Installation
 
-  ## Configuration
-
-      config :ex_maude,
-        backend: :nif,
-        max_response_bytes: 16_777_216
-
-  ## Getting the NIF
-
-  Published Hex packages use checksummed precompiled binaries for the supported
-  targets below. The release pipeline generates the checksum file after the
-  matching GitHub release assets exist and before publishing the package.
-
-  A source checkout intentionally has an empty checksum file, so development
-  builds must opt into compilation from source (requires a Rust toolchain):
+  Hex packages include checksums for precompiled libraries. To build from a
+  source checkout, install Rust and run one of these commands.
 
       EX_MAUDE_BUILD=1 mix compile --force        # in this project
       EX_MAUDE_BUILD=1 mix deps.compile ex_maude  # as a dependency
 
-  Use `:port` as the default when a precompiled NIF is unavailable and a local
-  Rust build is not desired.
+  Select the backend before starting a pool.
+
+      config :ex_maude, backend: :nif, max_response_bytes: 16_777_216
   """
 
   @behaviour ExMaude.Backend
@@ -254,7 +226,8 @@ defmodule ExMaude.Backend.NIF do
   """
   @spec load_file(GenServer.server(), Path.t()) :: :ok | {:error, term()}
   def load_file(server, path) do
-    Dispatch.call(server, :load_file, path, Config.timeout(@default_timeout))
+    with {:ok, _} <- Dispatch.call(server, :load_file, path, Config.timeout(@default_timeout)),
+         do: :ok
   end
 
   @impl ExMaude.Backend
@@ -355,17 +328,14 @@ defmodule ExMaude.Backend.NIF do
 
   @impl GenServer
   def handle_call({:execute, command, request}, from, state) do
-    run(Command.normalize(command), request, from, state, fn command ->
-      Telemetry.command_started(:nif, command)
-    end)
+    command = Command.normalize(command)
+    run(command, request, from, state, fn -> Telemetry.command_started(:nif, command) end)
   end
 
   def handle_call({:load_file, path, request}, from, state) do
     command = Command.normalize(Command.load_file(path))
 
-    with {:reply, {:ok, _}, state} <- run(command, request, from, state, fn _ -> :ok end) do
-      {:reply, :ok, state}
-    end
+    run(command, request, from, state, fn -> :ok end)
   end
 
   def handle_call(:alive?, _, %{handle: handle} = state) do
@@ -390,11 +360,9 @@ defmodule ExMaude.Backend.NIF do
   end
 
   defp run(command, request, from, state, on_admitted) do
-    case Dispatch.admit(request, from) do
+    case Dispatch.admit(request, from, on_admitted) do
       {:ok, request} ->
-        on_admitted.(command)
-
-        case run_native_execute(state, command, request, watched(from)) do
+        case execute_watched(state, command, request, elem(from, 0)) do
           {:ok, {entered, raw}} ->
             settle(raw, entered, request, from, state)
 
@@ -412,7 +380,7 @@ defmodule ExMaude.Backend.NIF do
             {:stop, {:shutdown, :caller_lost}, state}
 
           {:error, err} ->
-            stop_on_native_failure(err, state)
+            stop_on_native_failure(err, from, state)
         end
 
       {:error, outcome} ->
@@ -429,36 +397,50 @@ defmodule ExMaude.Backend.NIF do
       response_size: byte_size(raw)
     }
 
-    case Dispatch.settle(request, from) do
-      :ok ->
-        result = Parser.parse_backend_response(raw)
-        Dispatch.completed(:nif, Dispatch.result_outcome(result), measurements)
-        {:reply, result, state}
+    result = Parser.parse_backend_response(raw)
 
-      {:error, outcome} ->
-        # Nobody saw this result, yet the command may have changed the session.
-        Dispatch.completed(:nif, outcome, measurements)
-        {:stop, {:shutdown, outcome}, Dispatch.unseen(request), state}
+    case Dispatch.deliver(request, from, result, :nif, measurements) do
+      :ok -> {:noreply, state}
+      {:error, outcome} -> {:stop, {:shutdown, outcome}, state}
     end
   end
 
-  # The native call watches this process and releases the interpreter if it
-  # dies. Only local processes can be watched.
-  defp watched({caller, _}) when node(caller) == node(), do: caller
-  defp watched(_), do: self()
+  defp execute_watched(state, command, request, caller) when node(caller) == node(),
+    do: run_native_execute(state, command, request, caller)
 
-  # Every error surfaced by the native layer (timeout, EOF, I/O failure,
-  # poisoned lock) leaves the subprocess and its reader channel in an
-  # untrustworthy state: Maude may still be computing, and its eventual
-  # output sits in the channel where it would be served as the *next*
-  # command's response. Reply, then stop so the pool starts a fresh worker.
-  defp stop_on_native_failure(%Error{} = err, state) do
+  # The NIF can only monitor a local pid. Keep the proxy alive for the
+  # lifetime of this command, its remote caller and the local worker.
+  defp execute_watched(state, command, request, caller) do
+    worker = self()
+
+    proxy =
+      spawn(fn ->
+        Process.monitor(worker)
+        Process.monitor(caller)
+
+        receive do
+          :done -> :ok
+          {:DOWN, _, :process, _, _} -> :ok
+        end
+      end)
+
+    try do
+      run_native_execute(state, command, request, proxy)
+    after
+      send(proxy, :done)
+    end
+  end
+
+  # Native transport errors leave the input and output streams out of sync.
+  defp stop_on_native_failure(%Error{} = err, from, state) do
+    GenServer.reply(from, Dispatch.retiring({:error, err}))
+
     if err.type == :timeout do
       emit_telemetry(:timeout, %{timeout_ms: err.details.timeout_ms})
     end
 
     Dispatch.completed(:nif, Dispatch.failure_outcome(err))
-    {:stop, {:shutdown, {:native_failure, err.type}}, Dispatch.retiring({:error, err}), state}
+    {:stop, {:shutdown, {:native_failure, err.type}}, state}
   end
 
   # Stopping only signals the native cleanup thread, which keeps ownership of
@@ -493,8 +475,10 @@ defmodule ExMaude.Backend.NIF do
   end
 
   defp start_native(maude_path, timeout, deadline, opts) do
-    with {:ok, guard} <- Guard.launcher(opts) do
-      start_native(maude_path, timeout, deadline, guard, guard != nil)
+    case Guard.launcher(opts) do
+      {:ok, guard} -> start_native(maude_path, timeout, deadline, guard, guard != nil)
+      {:error, :timeout} -> {:error, {:nif_start_failed, Error.timeout(timeout)}}
+      {:error, _} = error -> error
     end
   end
 

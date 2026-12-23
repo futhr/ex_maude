@@ -1,44 +1,20 @@
 defmodule ExMaude.Backend.CNode do
   @moduledoc """
-  C-Node backend for ExMaude.
+  Runs Maude through a C bridge connected by Erlang distribution.
 
-  This backend communicates with Maude via a C-Node bridge process that uses
-  Erlang distribution protocol for structured binary communication.
+  Each worker starts one `maude_bridge` process and sends it commands tagged
+  with a unique reference. The bridge reads Maude's output and responds to
+  distribution ticks while a command runs. If the worker port or the
+  distribution connection closes, the bridge kills Maude's process group.
 
-  ## Features
-
-    * Full process isolation - C-Node crash doesn't affect the BEAM
-    * Ref-tagged Erlang distribution messages around Maude text commands
-
-  ## Trade-offs
-
-    * Requires compiled C code (maude_bridge binary)
-    * More complex deployment (native dependency)
-    * Requires Erlang distribution (epmd must be running)
-
-  ## Bridge and interpreter ownership
-
-  The bridge's port is its lifeline. When the port closes, because the worker
-  stopped or was killed or because the VM is gone, the bridge kills Maude's
-  process group and exits, also in the middle of a command. It watches the
-  distribution connection in the same way and answers the node's ticks while a
-  command runs, so a command may take longer than the tick time.
-
-  ## Requirements
-
-  The C-Node bridge binary must be compiled:
-
-      cd c_src && make
-
-  Or it will be compiled automatically if `elixir_make` is configured.
-
-  ## Configuration
+  Start a distributed node with `epmd` available. The build needs a C compiler,
+  Make and OTP's `erl_interface` headers and library. Run `make -C c_src` to
+  build the bridge manually.
 
       config :ex_maude,
         backend: :cnode,
         timeout: 30_000,
         max_response_bytes: 16_777_216
-
   """
 
   @behaviour ExMaude.Backend
@@ -325,13 +301,9 @@ defmodule ExMaude.Backend.CNode do
   def encode_cookie_handshake(_), do: {:error, :invalid_cookie}
 
   defp run(operation, request, from, state, on_admitted) do
-    case Dispatch.admit(request, from) do
+    case Dispatch.admit(request, from, on_admitted) do
       {:ok, request} ->
-        on_admitted.()
         started = System.monotonic_time()
-
-        # Neither a caller that dies nor a shutdown may leave this worker
-        # waiting for the bridge.
         caller = Process.monitor(elem(from, 0))
 
         response =
@@ -357,10 +329,11 @@ defmodule ExMaude.Backend.CNode do
     end
   end
 
-  defp settle(_, {:error, %Error{type: :timeout}}, _, {request, _}, state),
-    do: stop_on_bridge_failure(Error.timeout(request.timeout), state)
+  defp settle(_, {:error, %Error{type: :timeout}}, _, {request, from}, state),
+    do: stop_on_bridge_failure(Error.timeout(request.timeout), from, state)
 
-  defp settle(_, {:error, %Error{} = err}, _, _, state), do: stop_on_bridge_failure(err, state)
+  defp settle(_, {:error, %Error{} = err}, _, {_, from}, state),
+    do: stop_on_bridge_failure(err, from, state)
 
   defp settle(_, {:error, :caller_lost}, measurements, _, state) do
     Dispatch.completed(:cnode, :caller_lost, measurements)
@@ -371,16 +344,11 @@ defmodule ExMaude.Backend.CNode do
   defp settle(_, {:error, {:stopping, reason}}, _, _, state), do: {:stop, reason, state}
 
   defp settle(operation, response, measurements, {request, from}, state) do
-    case Dispatch.settle(request, from) do
-      :ok ->
-        result = interpret(operation, response)
-        Dispatch.completed(:cnode, Dispatch.result_outcome(result), measurements)
-        {:reply, result, state}
+    result = interpret(operation, response)
 
-      {:error, outcome} ->
-        # Nobody saw this result, yet the command may have changed the session.
-        Dispatch.completed(:cnode, outcome, measurements)
-        {:stop, {:shutdown, outcome}, Dispatch.unseen(request), state}
+    case Dispatch.deliver(request, from, result, :cnode, measurements) do
+      :ok -> {:noreply, state}
+      {:error, outcome} -> {:stop, {:shutdown, outcome}, state}
     end
   end
 
@@ -404,17 +372,16 @@ defmodule ExMaude.Backend.CNode do
   # healthy, keep the worker.
   defp interpret({:load_file, _}, {:error, output}), do: {:error, Error.from_output(output)}
 
-  # A timeout or bridge-level failure leaves the bridge's Maude session in
-  # an indeterminate state — Maude cannot cancel an in-flight computation,
-  # and its eventual output would be misattributed to the next caller.
-  # Reply, then stop so the pool starts a fresh bridge + Maude pair.
-  defp stop_on_bridge_failure(%Error{} = err, state) do
+  # A late bridge response could otherwise be read by the next caller.
+  defp stop_on_bridge_failure(%Error{} = err, from, state) do
+    GenServer.reply(from, Dispatch.retiring({:error, err}))
+
     if err.type == :timeout do
       emit_telemetry(:timeout, %{timeout_ms: err.details.timeout_ms})
     end
 
     Dispatch.completed(:cnode, Dispatch.failure_outcome(err))
-    {:stop, {:shutdown, {:bridge_failure, err.type}}, Dispatch.retiring({:error, err}), state}
+    {:stop, {:shutdown, {:bridge_failure, err.type}}, state}
   end
 
   # Sends a ref-tagged request and selectively receives the matching

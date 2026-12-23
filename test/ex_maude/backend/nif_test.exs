@@ -70,10 +70,12 @@ defmodule ExMaude.Backend.NIFTest do
       state = %NIF{handle: make_ref()}
       expected_type = if Backend.available?(:nif), do: :nif_error, else: :nif_not_loaded
 
-      assert {:stop, {:shutdown, {:native_failure, ^expected_type}}, {:retiring, {:error, error}},
-              ^state} =
-               NIF.handle_call({:execute, "reduce in NAT : 1 .", request()}, from(), state)
+      {worker, ref} = from = {self(), make_ref()}
 
+      assert {:stop, {:shutdown, {:native_failure, ^expected_type}}, ^state} =
+               NIF.handle_call({:execute, "reduce in NAT : 1 .", request()}, from, state)
+
+      assert_received {^ref, {:retiring, ^worker, {:error, error}}}
       assert error.type == expected_type
     end
 
@@ -81,10 +83,12 @@ defmodule ExMaude.Backend.NIFTest do
       state = %NIF{handle: make_ref()}
       expected_type = if Backend.available?(:nif), do: :nif_error, else: :nif_not_loaded
 
-      assert {:stop, {:shutdown, {:native_failure, ^expected_type}}, {:retiring, {:error, error}},
-              ^state} =
-               NIF.handle_call({:load_file, "/tmp/missing.maude", request()}, from(), state)
+      {worker, ref} = from = {self(), make_ref()}
 
+      assert {:stop, {:shutdown, {:native_failure, ^expected_type}}, ^state} =
+               NIF.handle_call({:load_file, "/tmp/missing.maude", request()}, from, state)
+
+      assert_received {^ref, {:retiring, ^worker, {:error, error}}}
       assert error.type == expected_type
     end
 
@@ -149,8 +153,6 @@ defmodule ExMaude.Backend.NIFTest do
       end
     end
   end
-
-  defp from, do: {self(), make_ref()}
 
   defp request do
     {:ok, request} = ExMaude.Dispatch.new(1_000)

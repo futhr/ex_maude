@@ -1,15 +1,7 @@
 defmodule ExMaude.PoolShutdownTest do
   @moduledoc """
-  Checks that no interpreter is left behind when the VM ends, however it ends.
-
-  Each case runs in its own VM. Every worker is busy with a command that never
-  ends when the VM goes away, which is the case that end-of-input cannot clean
-  up: an interpreter in the middle of a command does not read its input.
-
-  An orderly stop runs the workers' shutdown. A halt, a crash and `SIGKILL`
-  run nothing in the VM, so there only the guard, or the C-Node bridge, can
-  end the interpreters. Those cases use interpreters that have a child of
-  their own, which has to go as well.
+  Runs busy interpreters in a disposable VM and checks their PIDs after exit.
+  Guarded cases also check the child each interpreter started.
   """
 
   use ExUnit.Case, async: true
@@ -24,7 +16,7 @@ defmodule ExMaude.PoolShutdownTest do
   @moduletag :tmp_dir
   @moduletag timeout: 60_000
 
-  describe "without a guard, an orderly stop leaves nothing behind:" do
+  describe "an orderly stop ends the direct unguarded interpreter" do
     test "port", %{tmp_dir: dir} do
       assert_nothing_left(
         end_while_busy("port", dir, command: "hang", exit: :stop, guard: false),
@@ -105,7 +97,7 @@ defmodule ExMaude.PoolShutdownTest do
     args = [backend, @fake_maude, command, to_string(exit), to_string(guard)]
 
     assert {:ok, result} = DisposableVM.run("pool_shutdown_probe.exs", args, opts)
-    result
+    Map.put(result, :expected_children, if(command == "brood", do: 4, else: 0))
   end
 
   # The VM has exited by now, so nothing is left in it that could clean up.
@@ -119,7 +111,7 @@ defmodule ExMaude.PoolShutdownTest do
     children = for file <- broods, do: String.trim(File.read!(Path.join(dir, file)))
 
     assert length(interpreters) == 4
-    assert length(children) in [0, 4]
+    assert length(children) == result.expected_children
 
     for {kind, os_pids} <- [
           interpreter: interpreters,

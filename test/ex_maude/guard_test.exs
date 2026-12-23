@@ -26,6 +26,32 @@ defmodule ExMaude.GuardTest do
     end
   end
 
+  test "an uncached guard probe cannot start Maude past the deadline", %{tmp_dir: dir} do
+    marker = Path.join(dir, "started")
+
+    helper =
+      script(dir, "slow_guard", """
+      if [ "$#" -eq 0 ]; then
+        sleep 0.3
+        exit 64
+      fi
+      touch "#{marker}"
+      exec "$@"
+      """)
+
+    opts = [
+      maude_path: Path.expand("../support/fake_maude.sh", __DIR__),
+      guard_path: helper,
+      guard: :required,
+      startup_deadline_ms: System.monotonic_time(:millisecond) + 100
+    ]
+
+    Process.flag(:trap_exit, true)
+    assert {:error, {:maude_start_failed, :no_prompt}} = ExMaude.Backend.Port.start_link(opts)
+    refute File.exists?(marker)
+    assert {:ok, ^helper} = Guard.launcher(guard_path: helper, guard: :required)
+  end
+
   describe "launcher/1" do
     test "false never uses a guard", %{tmp_dir: dir} do
       assert {:ok, nil} = Guard.launcher(guard: false)
@@ -125,6 +151,16 @@ defmodule ExMaude.GuardTest do
       helper = script(dir, "helper", "exit 64")
       assert {:ok, ^helper} = Guard.launcher(guard: true, guard_path: helper)
       assert {:ok, ^helper} = Guard.launcher(guard: :required, guard_path: helper)
+    end
+
+    test "removing execute permission invalidates a successful probe", %{tmp_dir: dir} do
+      helper = script(dir, "helper", "exit 64")
+      assert {:ok, ^helper} = Guard.launcher(guard_path: helper)
+      File.chmod!(helper, 0o644)
+      assert {:ok, nil} = Guard.launcher(guard_path: helper)
+
+      assert {:error, {:guard_unavailable, ^helper}} =
+               Guard.launcher(guard_path: helper, guard: :required)
     end
 
     test "a rebuilt helper is looked at again", %{tmp_dir: dir} do

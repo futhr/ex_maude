@@ -51,32 +51,38 @@ defmodule ExMaude.Subprocess do
   end
 
   defp collect_owned(executable, args, deadline, max_bytes, owner_ref) do
-    case Guard.wrap(executable, args) do
-      {:ok, {executable, args}, guarded} ->
-        port =
-          Port.open({:spawn_executable, executable}, [
-            :binary,
-            :exit_status,
-            :stderr_to_stdout,
-            :use_stdio,
-            args: args
-          ])
+    with {:ok, {program, args}, guarded} <-
+           Guard.wrap(executable, args, startup_deadline_ms: deadline),
+         :ok <- check_owner(owner_ref, deadline) do
+      port =
+        Port.open({:spawn_executable, program}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          :use_stdio,
+          args: args
+        ])
 
-        try do
-          ownership = {deadline, owner_ref}
-          collect(port, ownership, max_bytes, [], 0)
-        after
-          stop(port, guarded)
-        end
-
-      {:error, {:spawn, reason}} ->
-        {:error, reason}
-
-      {:error, reason} ->
-        {:error, reason}
+      try do
+        collect(port, {deadline, owner_ref}, max_bytes, [], 0)
+      after
+        stop(port, guarded)
+      end
+    else
+      {:error, {:spawn, reason}} -> {:error, reason}
+      {:error, reason} -> {:error, reason}
     end
   rescue
     error in ErlangError -> {:error, error.original}
+  end
+
+  # The first use of a guard may have run a separate capability probe.
+  defp check_owner(owner_ref, deadline) do
+    receive do
+      {:DOWN, ^owner_ref, :process, _, _} -> {:error, :owner_lost}
+    after
+      0 -> if System.monotonic_time(:millisecond) < deadline, do: :ok, else: {:error, :timeout}
+    end
   end
 
   defp collect(port, {deadline, owner_ref} = ownership, limit, chunks, size) do

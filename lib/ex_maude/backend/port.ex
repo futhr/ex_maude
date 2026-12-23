@@ -1,59 +1,28 @@
 defmodule ExMaude.Backend.Port do
   @moduledoc """
-  Port-based backend for ExMaude.
+  Runs one interactive Maude process over an Erlang port. This is the default
+  backend. It reads through the next `Maude> ` prompt for each command.
 
-  This backend communicates with Maude via an Erlang Port over plain pipes,
-  passing `-interactive` so Maude prints its prompt for response detection
-  (the same mode the C-Node and NIF backends use).
+  Commands run in arrival order. A pool-wide load can reach a checked-out
+  worker and wait behind its current command. Queue time counts against the
+  command timeout. An expired request is discarded before writing. A timeout
+  after writing retires the worker so the next caller gets a fresh session.
 
-  ## Features
+  ## Startup
 
-    * Full process isolation - Maude crashes don't affect the BEAM
-    * Works with any Maude installation
-    * Works without native code. With a C compiler present, the small
-      `maude_guard` helper is built and used; see `ExMaude.Guard`
+  `:startup_timeout_ms` caps each prompt wait. `:startup_deadline_ms` is an
+  optional absolute `System.monotonic_time(:millisecond)` timestamp covering
+  launch, the initial prompt and all preloads. It cannot interrupt synchronous
+  filesystem calls. Subsequent commands have their own deadlines.
 
-  ## Trade-offs
-
-    * Port messaging and text parsing occur for every command
-    * Regex-based error detection
-    * Larger memory footprint per worker
-
-  ## Configuration
+  Use `start_link/1` under a supervisor or `start/1` to tie the worker to
+  the calling process. See `ExMaude.Guard` for process cleanup on VM exit.
 
       config :ex_maude,
         backend: :port,
         max_response_bytes: 16_777_216,
-        use_pty: false,  # Set to true to wrap Maude in a PTY (script/unbuffer)
-        guard: true      # true | false | :required, see ExMaude.Guard
-
-  ## Timeouts and worker lifecycle
-
-  Each command carries its own timeout. When it fires, the caller receives
-  `{:error, %ExMaude.Error{type: :timeout}}` and the worker **stops** with
-  `{:shutdown, :command_timeout}` so the pool replaces it with a fresh
-  process. Maude has no way to cancel an in-flight computation, so a
-  timed-out session is in an indeterminate state — reusing it could deliver
-  the previous command's response to the next caller.
-
-  A command that arrives while another one runs waits its turn. The pool hands
-  a worker to one caller at a time, but a load that is sent to every worker
-  also reaches the checked-out ones. The waiting command's deadline keeps
-  running, and a command whose deadline passes before its turn is never sent.
-
-  ## Interpreter ownership
-
-  The interpreter runs behind `maude_guard` when that helper is built. Closing
-  the port, which also happens when the worker is killed and when the VM goes
-  away in any manner, makes the guard kill the interpreter's process group.
-  Without the guard the worker signals the interpreter's process id when it
-  stops, and nothing ends a busy interpreter once the VM is gone.
-
-  Optional `:startup_deadline_ms` is an integer timestamp in this VM's monotonic
-  millisecond clock. It caps the whole initial prompt/model-preload sequence;
-  `:startup_timeout_ms` still caps each wait. Omitting the deadline preserves
-  the per-wait behavior. Expired startup retires its native process. This does
-  not impose a deadline on later commands or preempt synchronous filesystem I/O.
+        use_pty: false,
+        guard: true
   """
 
   @behaviour ExMaude.Backend
@@ -97,7 +66,7 @@ defmodule ExMaude.Backend.Port do
           buffer_size: non_neg_integer(),
           scan_tail: binary(),
           pending: pending() | nil,
-          waiting: :queue.queue({term(), GenServer.from(), integer()}),
+          waiting: :queue.queue({term(), GenServer.from()}),
           maude_path: String.t() | nil,
           os_pid: non_neg_integer() | nil,
           guarded: boolean(),
@@ -207,7 +176,7 @@ defmodule ExMaude.Backend.Port do
 
     max_response_bytes = response_limit(opts[:max_response_bytes])
 
-    case start_before_deadline(maude_path, opts, startup_timeout) do
+    case start_before_deadline(maude_path, opts, startup_timeout, owner) do
       {:ok, port, guarded} ->
         state = %__MODULE__{
           port: port,
@@ -241,8 +210,9 @@ defmodule ExMaude.Backend.Port do
     end
   end
 
-  defp start_before_deadline(maude_path, opts, startup) do
-    with {:ok, _} <- startup_remaining(startup), do: start_maude_port(maude_path, opts)
+  defp start_before_deadline(maude_path, opts, startup, owner) do
+    with {:ok, _} <- startup_remaining(startup),
+         do: start_maude_port(maude_path, opts, startup, owner)
   end
 
   defp startup_remaining({timeout, deadline}, now \\ System.monotonic_time(:millisecond)) do
@@ -258,13 +228,15 @@ defmodule ExMaude.Backend.Port do
 
   @impl GenServer
   def handle_call({:execute, command, request}, from, %{pending: nil} = state) do
-    case Dispatch.admit(request, from) do
-      {:ok, request} ->
-        command = Command.port_command(command)
+    command = Command.port_command(command)
+    on_start = fn -> Telemetry.command_started(:port, command) end
 
+    case Dispatch.admit(request, from, on_start) do
+      {:ok, request} ->
         if Port.command(state.port, command, [:nosuspend]) do
-          begin_command(command, request, from, state)
+          begin_command(request, from, state)
         else
+          Dispatch.completed(:port, :error)
           {:reply, {:error, Error.new(:busy, "Maude input pipe is full")}, state}
         end
 
@@ -274,12 +246,8 @@ defmodule ExMaude.Backend.Port do
   end
 
   def handle_call({:execute, _, _} = call, from, state) do
-    # A command is in flight, so this one waits its turn, as it would in the
-    # mailbox of a backend that blocks during a command. The pool hands a
-    # worker to one caller at a time, but a load sent to every worker also
-    # reaches the workers that are checked out. The caller's deadline keeps
-    # running while it waits and is checked again when its turn comes.
-    queued = {call, from, System.monotonic_time(:millisecond)}
+    # A pool-wide load can reach a checked-out worker.
+    queued = {call, from}
     {:noreply, %{state | waiting: :queue.in(queued, state.waiting)}}
   end
 
@@ -316,13 +284,12 @@ defmodule ExMaude.Backend.Port do
   end
 
   def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
-    Logger.error("Maude process exited with status #{status}")
-    emit_telemetry(:crash, %{exit_status: status})
-
     if state.pending do
       GenServer.reply(state.pending.from, Dispatch.retiring({:error, Error.crash(status)}))
     end
 
+    Logger.error("Maude process exited with status #{status}")
+    emit_telemetry(:crash, %{exit_status: status})
     {:stop, {:maude_exit, status}, %{state | pending: nil}}
   end
 
@@ -373,11 +340,9 @@ defmodule ExMaude.Backend.Port do
 
   # Private functions
 
-  defp begin_command(command, request, {caller, _} = from, state) do
+  defp begin_command(request, {caller, _} = from, state) do
     ref = make_ref()
-    timer = Process.send_after(self(), {:command_timeout, ref}, request.budget)
-
-    Telemetry.command_started(:port, command)
+    timer = Process.send_after(self(), {:command_timeout, ref}, request.expires_at, abs: true)
 
     pending = %{
       from: from,
@@ -402,17 +367,13 @@ defmodule ExMaude.Backend.Port do
   defp complete_command(raw, %{pending: pending} = state) do
     measurements = Map.put(pending_times(pending), :response_size, byte_size(raw))
 
-    case Dispatch.settle(pending.request, pending.from) do
-      :ok ->
-        response = parse_response(raw)
-        reply_to_pending(pending, response)
-        Dispatch.completed(:port, Dispatch.result_outcome(response), measurements)
-        next_command(reset_response(%{state | pending: nil}))
+    Process.cancel_timer(pending.timer)
+    Process.demonitor(pending.caller_ref, [:flush])
+    state = reset_response(%{state | pending: nil})
 
-      {:error, outcome} ->
-        reply_to_pending(pending, Dispatch.unseen(pending.request))
-        Dispatch.completed(:port, outcome, measurements)
-        {:stop, {:shutdown, outcome}, reset_response(%{state | pending: nil})}
+    case Dispatch.deliver(pending.request, pending.from, parse_response(raw), :port, measurements) do
+      :ok -> next_command(state)
+      {:error, reason} -> {:stop, {:shutdown, reason}, state}
     end
   end
 
@@ -423,10 +384,7 @@ defmodule ExMaude.Backend.Port do
       {:empty, _} ->
         {:noreply, state}
 
-      {{:value, {{:execute, command, request}, from, queued_at}}, waiting} ->
-        waited = System.monotonic_time(:millisecond) - queued_at
-        call = {:execute, command, Dispatch.waited(request, from, waited)}
-
+      {{:value, {call, from}}, waiting} ->
         case handle_call(call, from, %{state | waiting: waiting}) do
           {:reply, reply, state} ->
             GenServer.reply(from, reply)
@@ -522,14 +480,19 @@ defmodule ExMaude.Backend.Port do
     end
   end
 
-  defp start_maude_port(maude_path, opts) do
+  defp start_maude_port(maude_path, opts, startup, owner) do
     maude_executable = find_executable(maude_path)
     use_pty = Keyword.get(opts, :use_pty, Application.get_env(:ex_maude, :use_pty, false))
 
     {executable, args} = resolve_launcher(use_pty, :os.type(), maude_executable)
 
-    case Guard.wrap(executable, args, opts) do
-      {:ok, launcher, guarded} -> open_port(launcher, guarded)
+    with {:ok, launcher, guarded} <- Guard.wrap(executable, args, opts),
+         {:ok, _} <- startup_remaining(startup),
+         true <- is_nil(owner) or Process.alive?(owner) do
+      open_port(launcher, guarded)
+    else
+      false -> {:error, :owner_lost}
+      {:error, :timeout} -> {:error, :no_prompt}
       {:error, {:spawn, reason}} -> {:error, %ErlangError{original: reason}}
       {:error, reason} -> {:error, reason}
     end

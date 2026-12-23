@@ -291,6 +291,7 @@ defmodule ExMaude.MixProject do
           "test/ex_maude/backend/nif_integration_test.exs",
           "test/ex_maude/backend/nif_lifecycle_test.exs",
           "test/ex_maude/backend/dispatch_expiry_test.exs",
+          "test/ex_maude/backend/dispatch_delivery_test.exs",
           "test/ex_maude/pool_shutdown_test.exs"
           | args
         ]

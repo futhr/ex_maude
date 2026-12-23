@@ -26,18 +26,6 @@ defmodule ExMaude.DispatchTest do
 
   defp from, do: {self(), make_ref()}
 
-  # A process identifier of a node that does not exist, in the external
-  # format: node name, id, serial and creation.
-  defp remote_caller do
-    name = "elsewhere@nowhere"
-
-    pid =
-      :erlang.binary_to_term(<<131, 88, 119, byte_size(name), name::binary, 7::32, 0::32, 1::32>>)
-
-    true = node(pid) != node()
-    {pid, make_ref()}
-  end
-
   defp dead_caller do
     {pid, ref} = spawn_monitor(fn -> :ok end)
     receive do: ({:DOWN, ^ref, _, _, _} -> {pid, make_ref()})
@@ -66,26 +54,6 @@ defmodule ExMaude.DispatchTest do
     end
   end
 
-  test "a caller on another node is charged for its wait inside a worker" do
-    {:ok, request} = Dispatch.new(1_000)
-
-    # Its clock cannot be read here, so admission starts its budget anew.
-    assert {:ok, %{budget: 1_000, expires_at: expires_at}} =
-             Dispatch.admit(request, remote_caller())
-
-    assert_in_delta expires_at, System.monotonic_time(:millisecond) + 1_000, 50
-
-    assert %{budget: 700} = waited = Dispatch.waited(request, remote_caller(), 300)
-    assert {:ok, %{budget: 700}} = Dispatch.admit(waited, remote_caller())
-
-    assert %{budget: 0} = spent = Dispatch.waited(request, remote_caller(), 1_000)
-    assert {:error, :dispatch_expired} = Dispatch.admit(spent, remote_caller())
-    assert %{budget: 0} = Dispatch.waited(request, remote_caller(), 5_000)
-
-    # A local caller's expiry counts the wait already.
-    assert Dispatch.waited(request, from(), 300) == request
-  end
-
   test "admission narrows the budget and refuses expired or abandoned requests" do
     {:ok, request} = Dispatch.new(5_000)
     assert {:ok, %{budget: budget}} = Dispatch.admit(request, from())
@@ -100,14 +68,7 @@ defmodule ExMaude.DispatchTest do
     {:ok, request} = Dispatch.new(5_000)
     now = System.monotonic_time(:millisecond)
     assert :ok = Dispatch.settle(request, from())
-    # Expired, but the caller is still inside its grace period.
-    assert :ok = Dispatch.settle(%{request | expires_at: now}, from())
-
-    # A caller waits a second past the expiry. A worker stops accepting sooner,
-    # so an accepted reply cannot cross the caller giving up.
-    assert {:error, :late_completion} =
-             Dispatch.settle(%{request | expires_at: now - 500}, from())
-
+    assert {:error, :late_completion} = Dispatch.settle(%{request | expires_at: now}, from())
     assert {:error, :caller_lost} = Dispatch.settle(request, dead_caller())
   end
 
@@ -136,10 +97,19 @@ defmodule ExMaude.DispatchTest do
     refute Process.alive?(server)
   end
 
+  test "a dropped call alias cannot acknowledge a result" do
+    {:ok, request} = Dispatch.new(5_000)
+    tag = :erlang.alias()
+    :erlang.unalias(tag)
+    from = {self(), [:alias | tag]}
+    assert {:error, :late_completion} = Dispatch.deliver(request, from, :ok, :port, %{})
+    refute_received {_, {:confirm, _, _, _}}
+  end
+
   test "an unseen result is reported to its caller as a timeout by a retiring worker" do
     {:ok, request} = Dispatch.new(250)
 
-    assert {:retiring, {:error, %Error{type: :timeout, details: %{timeout_ms: 250}}}} =
+    assert {:retiring, _, {:error, %Error{type: :timeout, details: %{timeout_ms: 250}}}} =
              Dispatch.unseen(request)
   end
 

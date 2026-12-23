@@ -1,62 +1,42 @@
 defmodule ExMaude.Guard do
   @moduledoc """
-  The helper process that ends an interpreter when the Erlang VM goes away.
+  Controls process cleanup for Port and NIF workers on Unix.
 
-  The VM never signals an operating-system child. However it stops, whether by
-  `System.stop/1`, `System.halt/1`, a crash or `SIGKILL`, it only closes its
-  pipes, and a Maude that is rewriting does not look at them. Without help, a
-  busy interpreter therefore outlives the VM and keeps a processor busy.
-
-  `maude_guard` is a small C program that ExMaude builds next to the C-Node
-  bridge. Workers start Maude through it. The guard puts the interpreter in a
-  process group of its own and kills that group the moment the VM's end of the
-  pipe closes, so wrappers and other descendants go with it. Stopping a worker
-  uses the same path: the worker closes its port, and never signals a process
-  id.
-
-  ## Coverage
-
-    * **Port** and **NIF** workers start Maude through the guard.
-    * **C-Node** workers need no guard: the bridge applies the same rules to
-      the Maude it starts.
-    * On Linux the interpreter is also ended when the guard itself is killed,
-      and descendants that left the process group are found and ended.
-    * On macOS neither of those two is possible. A guard that is killed with
-      `SIGKILL` leaves its interpreter, and a descendant that moved to its own
-      session survives. With `use_pty: true` Maude is such a descendant. It
-      still ends there, because it loses its terminal when the wrapper is
-      killed.
-    * Windows has no guard.
+  A busy Maude process can keep rewriting after the VM closes its pipes.
+  `maude_guard` watches a pipe connected to the VM and kills Maude's process
+  group when the pipe closes. This also covers a VM crash or abrupt halt.
+  The C-Node bridge manages its own process group independently of this setting.
 
   ## Configuration
 
-      # Default: use the guard when it is built.
-      config :ex_maude, guard: true
+  Set `:guard` on a worker, on `ExMaude.Pool.child_spec/1` or in application
+  configuration. Worker options take precedence.
 
-      # Refuse to start a worker that would run without it.
+    * `true` (default) uses the helper when available. On Unix, ExMaude logs
+      a warning once per missing or unusable helper path.
+    * `:required` fails startup if the helper cannot run.
+    * `false` starts the configured executable directly.
+
+  For example, an application can require the guard by default.
+
       config :ex_maude, guard: :required
 
-      # Never use it.
-      config :ex_maude, guard: false
+  Building the helper requires Make and a C compiler. Setting
+  `EX_MAUDE_BUILD_CNODE=0` skips both native helpers. Use `available?/0` to
+  check the helper in the deployed environment. Windows has no guard.
 
-  A pool can override the setting: `ExMaude.Pool.child_spec(guard: :required)`.
+  ## Limits
 
-  The guard is compiled from `c_src/maude_guard.c` when the package is
-  compiled and a C compiler is present. Without one, or with
-  `EX_MAUDE_BUILD_CNODE=0`, workers start Maude directly and an abrupt VM exit
-  can leave busy interpreters behind. A worker that starts this way without
-  having been told to logs a warning, once. Use `available?/0` to check at
-  boot, or set `guard: :required` to make a missing guard a start failure.
+  On Linux the guard also adopts orphaned descendants, and the kernel kills
+  the direct child if the guard dies. On macOS a process that leaves the group
+  can survive, as can the interpreter if the guard itself receives `SIGKILL`.
+  A PTY wrapper can put Maude in a separate session where cleanup depends on
+  terminal hangup.
 
-  ## Without the guard
-
-  A Port worker's interpreter keeps running if it is busy when the VM exits
-  abruptly. So does a NIF worker's, and that one also inherits every
-  descriptor the VM had open without close-on-exec, among them the pipes that
-  the helpers of other workers watch. A C-Node bridge in the same VM then does
-  not notice that the VM is gone until the NIF's interpreter ends. Do not
-  combine `guard: false` with the NIF backend where interpreters must not
-  outlive the VM.
+  Unguarded workers target only the direct child during orderly shutdown.
+  Descendants can survive even a normal stop. After an abrupt VM exit the
+  interpreter itself may also survive. An unguarded NIF child can inherit
+  open pipe descriptors and delay cleanup by other workers' helpers.
   """
 
   import Bitwise, only: [&&&: 2]
@@ -65,8 +45,7 @@ defmodule ExMaude.Guard do
 
   require Logger
 
-  # What the guard exits with when it is given no program to run, and how
-  # long it gets to say so.
+  # A runnable helper exits with EX_USAGE when called without arguments.
   @usage_status 64
   @probe_timeout_ms 2_000
 
@@ -97,27 +76,37 @@ defmodule ExMaude.Guard do
 
   """
   @spec available?() :: boolean()
-  def available?, do: usable?(path())
+  def available?, do: usable?(path(), :none)
 
   @doc false
-  # The executable to start an interpreter through, or `nil` to start it
-  # directly. `:guard` in `opts` overrides the application setting, and
-  # `:guard_path` the location, which tests use.
-  @spec launcher(keyword()) :: {:ok, Path.t() | nil} | {:error, {:guard_unavailable, Path.t()}}
+  @spec launcher(keyword()) ::
+          {:ok, Path.t() | nil} | {:error, :timeout | {:guard_unavailable, Path.t()}}
   def launcher(opts \\ []) do
     guard = Keyword.get(opts, :guard_path) || path()
     mode = mode(opts)
 
+    deadline = Keyword.get(opts, :startup_deadline_ms, :none)
+    available = mode != false and usable?(guard, deadline)
+
     cond do
-      mode == false -> {:ok, nil}
-      usable?(guard) -> {:ok, guard}
-      mode == :required -> {:error, {:guard_unavailable, guard}}
-      true -> unguarded(guard)
+      is_integer(deadline) and System.monotonic_time(:millisecond) >= deadline ->
+        {:error, :timeout}
+
+      mode == false ->
+        {:ok, nil}
+
+      available ->
+        {:ok, guard}
+
+      mode == :required ->
+        {:error, {:guard_unavailable, guard}}
+
+      true ->
+        unguarded(guard)
     end
   end
 
-  # Running without the guard is allowed here, but nobody chose it. Said once
-  # for each place the guard was looked for, where a guard can exist at all.
+  # Warn once per path only when falling back implicitly.
   defp unguarded(guard) do
     key = {__MODULE__, :unguarded, guard}
 
@@ -135,13 +124,10 @@ defmodule ExMaude.Guard do
   end
 
   @doc false
-  # The command line that starts `executable`, behind the guard when one is
-  # used, and whether it is. The VM reports a missing or non-executable
-  # program when it opens a port. Behind a guard it would only see the guard's
-  # exit status, so the program is checked here and reported the same way.
+  # Preserve the spawn error that Port.open would report for an unwrapped executable.
   @spec wrap(Path.t(), [String.t()], keyword()) ::
           {:ok, {Path.t(), [String.t()]}, boolean()}
-          | {:error, {:guard_unavailable, Path.t()} | {:spawn, File.posix()}}
+          | {:error, :timeout | {:guard_unavailable, Path.t()} | {:spawn, File.posix()}}
   def wrap(executable, args, opts \\ []) do
     case launcher(opts) do
       {:ok, nil} ->
@@ -163,39 +149,39 @@ defmodule ExMaude.Guard do
     end
   end
 
-  # Whether the helper exists and can be executed here. One that was built
-  # for another system, such as an image with a different C library, is a
-  # regular file that does not run. Without arguments the guard only reports a
-  # usage error, which is the answer looked for. The answer is kept for as
-  # long as the file is unchanged.
-  defp usable?(guard) do
+  # A release built against a different libc may contain an unusable binary.
+  defp usable?(guard, deadline) do
     case identity(guard) do
-      {:ok, identity} -> remembered(guard, identity)
+      {:ok, identity} -> remembered(guard, identity, deadline)
       :error -> false
     end
   end
 
   defp identity(guard) do
     with {:unix, _} <- :os.type(),
-         {:ok, %File.Stat{type: :regular, mtime: mtime, size: size}} <- File.stat(guard) do
-      {:ok, {mtime, size}}
+         {:ok, %File.Stat{type: :regular} = stat} <- File.stat(guard),
+         true <- (stat.mode &&& 0o111) != 0 do
+      {:ok, {stat.inode, stat.mode, stat.mtime, stat.ctime, stat.size}}
     else
       _ -> :error
     end
   end
 
-  defp remembered(guard, identity) do
+  defp remembered(guard, identity, deadline) do
     key = {__MODULE__, guard}
 
     case :persistent_term.get(key, nil) do
-      {^identity, runs} -> runs
-      _ -> remember(key, identity, probe(guard))
+      {^identity, runs} ->
+        runs
+
+      _ ->
+        cap = System.monotonic_time(:millisecond) + @probe_timeout_ms
+        expires = if deadline == :none, do: cap, else: min(cap, deadline)
+        remember(key, identity, probe(guard, expires))
     end
   end
 
-  # Only an answer from the file itself is kept. A probe that could not be
-  # started or did not finish in time, as under memory or load pressure, says
-  # nothing about the file and is tried again by the next worker.
+  # Retry inconclusive probes on the next launch.
   defp remember(key, identity, {:answer, runs}) do
     :persistent_term.put(key, {identity, runs})
     runs
@@ -203,14 +189,15 @@ defmodule ExMaude.Guard do
 
   defp remember(_, _, :unknown), do: false
 
-  # A file the system cannot execute exits with the error's number. One that
-  # does not answer in time is not used; closing the port ends its input and
-  # nothing more is done about it.
-  defp probe(guard) do
-    port =
-      Port.open({:spawn_executable, guard}, [:binary, :exit_status, :stderr_to_stdout, args: []])
+  defp probe(guard, deadline) do
+    if System.monotonic_time(:millisecond) < deadline do
+      port =
+        Port.open({:spawn_executable, guard}, [:binary, :exit_status, :stderr_to_stdout, args: []])
 
-    await_usage(port, System.monotonic_time(:millisecond) + @probe_timeout_ms)
+      await_usage(port, deadline)
+    else
+      :unknown
+    end
   rescue
     _ in [ErlangError, ArgumentError] -> :unknown
   end
@@ -230,8 +217,7 @@ defmodule ExMaude.Guard do
     end
   end
 
-  # Closes the port if it is still open and removes what it left in the
-  # mailbox. After the unlink no exit message can follow.
+  # Unlink before flushing so no later exit message reaches the worker.
   defp forget(port) do
     Process.unlink(port)
     if Port.info(port), do: Port.close(port)
@@ -250,8 +236,7 @@ defmodule ExMaude.Guard do
   end
 
   @doc false
-  # Waits, for at most about half a second, until the process a closed port
-  # belonged to is gone. It only asks whether the id exists and signals nothing.
+  # Poll for exit without sending a signal to a potentially reused PID.
   @spec await_exit(non_neg_integer() | nil) :: :ok
   def await_exit(os_pid), do: await_exit(os_pid, 50)
 

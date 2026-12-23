@@ -1,38 +1,18 @@
 defmodule ExMaude.Server do
   @moduledoc """
-  GenServer that manages a single Maude process.
+  Runs commands on a specific Maude worker.
 
-  This module delegates to the configured backend (Port, C-Node, or NIF).
-  See `ExMaude.Backend` for backend selection.
-
-  ## Architecture
-
-  Each Server maintains a persistent Maude session. Commands are sent via
-  the configured backend and responses are collected until complete.
-
-  ## Usage
-
-  This module is typically used via `ExMaude.Pool` rather than directly:
+  Use `ExMaude.Pool.transaction/2` to borrow a worker. `start_link/1` starts
+  a dedicated worker using the configured `ExMaude.Backend`. A dedicated
+  worker retains module definitions and selection until it stops.
 
       {:ok, pid} = ExMaude.Server.start_link([])
-      {:ok, result} = ExMaude.Server.execute(pid, "reduce in NAT : 1 + 2 .")
+      {:ok, "3"} = ExMaude.Server.execute(pid, "reduce in NAT : 1 + 2 .")
+      :ok = ExMaude.Server.stop(pid)
 
-  ## Configuration
-
-  The following options can be passed to `start_link/1`:
-
-    * `:maude_path` - Path to Maude executable (default: resolved by `ExMaude.Binary`)
-    * `:preload_modules` - List of Maude files to load on startup
-    * `:max_response_bytes` - Maximum response size (default: 16 MiB)
-
-  ## Application Configuration
-
-      config :ex_maude,
-        backend: :port,              # :port | :cnode | :nif
-        maude_path: nil,             # nil = env, local install, or system PATH
-        use_pty: false,              # PTY wrapper opt-in (Port backend only)
-        telemetry_include_commands: false
-
+  Worker options include `:maude_path`, `:preload_modules` and
+  `:max_response_bytes` (default 16 MiB). Port and NIF workers also accept
+  `:guard`. See `ExMaude.Guard` for startup and shutdown behavior.
   """
 
   alias ExMaude.{Backend, Config}
@@ -52,9 +32,11 @@ defmodule ExMaude.Server do
 
   ## Options
 
-    * `:timeout` - Command deadline in ms, including pipe writes and reads.
-      Defaults to application `:timeout`, or the backend default (Port: 5000;
-      C-Node and NIF: 30000).
+    * `:timeout` limits the command in milliseconds, including time queued
+      at the worker. Defaults to the configured timeout, otherwise 5,000 ms
+      for Port and 30,000 ms for C-Node and NIF.
+    * `:deadline_ms` sets an absolute expiry on the caller's
+      `System.monotonic_time(:millisecond)` clock.
   """
   @spec execute(GenServer.server(), String.t(), keyword()) ::
           {:ok, String.t()} | {:error, term()}
@@ -92,7 +74,7 @@ defmodule ExMaude.Server do
   @spec default_timeout() :: pos_integer()
   def default_timeout, do: Config.timeout(@default_timeout_ms)
 
-  defp backend_for(server) when is_pid(server) do
+  defp backend_for(server) when is_pid(server) and node(server) == node() do
     with {:dictionary, dictionary} <- Process.info(server, :dictionary),
          {module, :init, 1} <- Keyword.get(dictionary, :"$initial_call"),
          true <- module in backend_modules() do
