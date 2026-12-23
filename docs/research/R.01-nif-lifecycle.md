@@ -13,6 +13,10 @@ Keep Port as the default. Keep verification with evidence on its isolated Port p
 > pass had left "confirm retirement before restoring capacity" undone, and that
 > busy Port and C-Node interpreters outlived an orderly shutdown. Both are fixed;
 > see [the stress test](#stress-test).
+>
+> **Third pass, 2026-12-23.** The abrupt-halt, descendant and real-Maude items
+> under [Not done](#not-done) are closed in
+> [R.02](R.02-interpreter-ownership.md).
 
 This is a research proposal. No benchmark, scheduler trace, native test or solver run was performed for this review. A source observation identifies code that exists today. Each proposed experiment below names the outcome that would confirm or disprove the concern.
 
