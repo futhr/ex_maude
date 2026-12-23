@@ -68,7 +68,8 @@ defmodule ExMaude.RealMaudeShutdownTest do
     File.mkdir_p!(journal)
 
     name = "real_#{System.pid()}_#{System.unique_integer([:positive])}"
-    distribution = if backend == "cnode", do: [sname: name], else: []
+    # Exercise an explicit node host even on machines with a different OS name.
+    distribution = if backend == "cnode", do: [sname: "#{name}@localhost"], else: []
 
     opts =
       [erl: "+SDio 10", env: [{"ERL_CRASH_DUMP", "/dev/null"}], status: status, watchdog: 90] ++

@@ -922,6 +922,22 @@ discard:
   ei_x_free(&response);
 }
 
+/* The worker addresses this bridge as name@host using the VM's host.
+ * ei_connect_init would choose a short name from the OS resolver instead. */
+static int init_bridge_node(ei_cnode *ec, const char *name,
+                            const char *erlang_node, const char *cookie) {
+  const char *at = strrchr(erlang_node, '@');
+  if (at == NULL || at[1] == '\0')
+    return -1;
+
+  char full_name[MAXATOMLEN];
+  int length = snprintf(full_name, sizeof(full_name), "%s%s", name, at);
+  if (length < 0 || (size_t)length >= sizeof(full_name))
+    return -1;
+
+  return ei_connect_xinit(ec, at + 1, name, full_name, NULL, cookie, 0);
+}
+
 /* Connect to Erlang node with retry logic and exponential backoff */
 static int connect_with_retry(ei_cnode *ec, char *nodename, int max_retries) {
   int fd;
@@ -1017,18 +1033,7 @@ int main(int argc, char **argv) {
 
   /* Initialize C-Node */
   ei_cnode ec;
-  char full_node_name[256];
-  /* Extract hostname from erlang_node (e.g., "test@studio" -> "studio") */
-  char hostname[128] = "localhost";
-  char *at_sign = strchr(erlang_node, '@');
-  if (at_sign != NULL) {
-    strncpy(hostname, at_sign + 1, sizeof(hostname) - 1);
-    hostname[sizeof(hostname) - 1] = '\0';
-  }
-  snprintf(full_node_name, sizeof(full_node_name), "%s@%s", node_name,
-           hostname);
-
-  if (ei_connect_init(&ec, node_name, cookie, 0) < 0) {
+  if (init_bridge_node(&ec, node_name, erlang_node, cookie) < 0) {
     fprintf(stderr, "Failed to init C-Node connection\n");
     clear_secret(cookie, sizeof(cookie));
     stop_maude();

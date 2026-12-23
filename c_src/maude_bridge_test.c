@@ -5,6 +5,23 @@
 #undef main
 #include <assert.h>
 
+static void test_bridge_node_name(void) {
+  ei_cnode ec;
+  assert(ei_init() == 0);
+  assert(init_bridge_node(&ec, "bridge", "vm@127.0.0.1", "test") == 0);
+  assert(strcmp(ei_thisnodename(&ec), "bridge@127.0.0.1") == 0);
+  assert(strcmp(ei_thishostname(&ec), "127.0.0.1") == 0);
+  assert(strcmp(ei_thisalivename(&ec), "bridge") == 0);
+  assert(init_bridge_node(&ec, "bridge", "vm", "test") < 0);
+  assert(init_bridge_node(&ec, "bridge", "vm@", "test") < 0);
+
+  char long_node[MAXATOMLEN];
+  memset(long_node, 'a', sizeof(long_node));
+  long_node[1] = '@';
+  long_node[sizeof(long_node) - 1] = '\0';
+  assert(init_bridge_node(&ec, "bridge", long_node, "test") < 0);
+}
+
 static void test_fragmented_prompt(void) {
   char output[] = "payload Maude> marker\nMaude> ";
   const size_t length = strlen(output);
@@ -139,6 +156,7 @@ static void test_closed_distribution_ends_a_wait(void) {
 }
 
 int main(void) {
+  test_bridge_node_name();
   test_fragmented_prompt();
   test_linear_response_scan();
   test_closed_port_ends_a_wait();

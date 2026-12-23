@@ -7,9 +7,10 @@ defmodule ExMaude.Backend.CNode do
   distribution ticks while a command runs. If the worker port or the
   distribution connection closes, the bridge kills Maude's process group.
 
-  Start a distributed node with `epmd` available. The build needs a C compiler,
-  Make and OTP's `erl_interface` headers and library. Run `make -C c_src` to
-  build the bridge manually.
+  Start a distributed node with `epmd` available. The bridge uses the host
+  from the node name. For a local session, run `iex --sname demo@localhost -S mix`.
+  The build needs a C compiler, Make and OTP's `erl_interface` headers and
+  library. Run `make -C c_src` to build the bridge manually.
 
       config :ex_maude,
         backend: :cnode,
