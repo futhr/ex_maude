@@ -76,7 +76,7 @@ defmodule ExMaude.BuildRegressionTest do
     File.chmod!(Path.join(bin, "erl"), 0o755)
 
     {output, status} =
-      System.cmd("make", ["all"],
+      System.cmd("make", [],
         cd: source_dir,
         stderr_to_stdout: true,
         env: [{"CC", "cc"}, {"PATH", bin <> ":" <> System.fetch_env!("PATH")}]
@@ -95,7 +95,7 @@ defmodule ExMaude.BuildRegressionTest do
     source_dir = copy_sources(dir)
 
     {output, status} =
-      System.cmd("make", ["all"], cd: source_dir, stderr_to_stdout: true, env: [{"CC", "cc"}])
+      System.cmd("make", [], cd: source_dir, stderr_to_stdout: true, env: [{"CC", "cc"}])
 
     assert status == 0, output
     assert File.regular?(Path.join(dir, "priv/maude_guard"))

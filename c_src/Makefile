@@ -7,6 +7,8 @@
 # protocol. It needs erl_interface, which is part of OTP but packaged
 # separately by some distributions; without it only the guard is built.
 
+.DEFAULT_GOAL := all
+
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS := -Wall -Wextra -Werror -Wno-unused-parameter
