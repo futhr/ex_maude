@@ -276,10 +276,15 @@ not inherited by consumers; add it explicitly to the host project's dependencies
 {:rustler, "~> 0.38", optional: true}
 ```
 
+For the first build, compile the host project and its dependencies together.
+
 ```bash
 mix deps.get
-EX_MAUDE_BUILD=1 mix deps.compile ex_maude
+EX_MAUDE_BUILD=1 mix compile
 ```
+
+Once the dependencies are built, use
+`EX_MAUDE_BUILD=1 mix deps.compile ex_maude --force` to rebuild just ExMaude.
 
 Development snapshots with an empty NIF checksum file keep the NIF unavailable
 unless a source build is requested. Port and C-Node remain usable independently.

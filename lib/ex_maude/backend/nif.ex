@@ -29,9 +29,14 @@ defmodule ExMaude.Backend.NIF do
       EX_MAUDE_BUILD=1 mix compile --force
 
   To build from source in a consuming project, add the optional dependency
-  `{:rustler, "~> 0.38", optional: true}` to that project before compiling.
+  `{:rustler, "~> 0.38", optional: true}` to that project. On the first build,
+  compile the project and its dependencies together.
 
       mix deps.get
+      EX_MAUDE_BUILD=1 mix compile
+
+  If the project has already compiled its dependencies, rebuild ExMaude alone.
+
       EX_MAUDE_BUILD=1 mix deps.compile ex_maude --force
 
   Select the backend before starting a pool.
