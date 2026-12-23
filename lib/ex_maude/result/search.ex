@@ -1,63 +1,17 @@
 defmodule ExMaude.Result.Search do
   @moduledoc """
-  Result of a Maude search operation.
+  Solutions and statistics parsed from Maude search output.
 
-  A search result contains all solutions found, along with statistics
-  about the search process like states explored and execution time.
+  `parse/1` returns a list of `ExMaude.Result.Solution` structs in
+  `:solutions` and the last reported state count and time in milliseconds
+  in `:states_explored` and `:time_ms`. Missing statistics are `nil`.
 
-  ## Structure
-
-    * `:solutions` - List of `ExMaude.Result.Solution` structs
-    * `:states_explored` - Total number of states visited during search
-    * `:time_ms` - Time taken in milliseconds
-
-  ## Search Arrow Types
-
-  Maude supports different search strategies via arrow operators:
-
-  | Arrow | Description |
-  |-------|-------------|
-  | `=>1` | One-step rewriting (exactly one rule application) |
-  | `=>+` | One or more steps (at least one rule application) |
-  | `=>*` | Zero or more steps (default, includes initial state) |
-  | `=>!` | Normal form (only states with no applicable rules) |
-
-  ## Maude Output Format
-
-  The parser handles Maude's search output format:
-
-      search [1, 100] in MOD : init =>* goal .
-
-      Solution 1 (state 5)
-      states: 42  rewrites: 156 in 10ms cpu
-      X:Nat --> 42
-      Y:Bool --> true
-
-      No more solutions.
-
-  ## State Space Concepts
-
-    * **State number** - Unique identifier for each state in the search graph
-    * **Solution number** - 1-indexed order in which solutions were found
-    * **Substitution** - Variable bindings that make the pattern match
-
-  ## Examples
-
-      {:ok, output} = ExMaude.execute("search [3] in MOD : init =>* goal .")
+      output = "Solution 1 (state 5)\\nX:Nat --> 42\\n"
       {:ok, result} = ExMaude.Result.Search.parse(output)
-      length(result.solutions)  #=> 3
-      result.states_explored    #=> 42
+      ["42"] = ExMaude.Result.Search.all_bindings(result, "X:Nat")
 
-      ExMaude.Result.Search.found?(result)  #=> true
-
-      first = ExMaude.Result.Search.first(result)
-      first.substitution["X:Nat"]  #=> "42"
-
-  ## See Also
-
-    * `ExMaude.Result.Solution` - Individual solution representation
-    * `ExMaude.Maude.search/4` - To perform searches
-    * `ExMaude.Result.Reduction` - For reduction results
+  `ExMaude.search/4` returns solution maps directly. For a record of search
+  limits and termination, use `ExMaude.Verification.SearchRun`.
   """
 
   alias ExMaude.Result.Solution

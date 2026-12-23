@@ -1,43 +1,19 @@
 defmodule ExMaude.Binary do
   @moduledoc """
-  Maude binary management and platform detection.
+  Locates the Maude executable for the current platform.
 
-  This module handles locating and managing Maude executables, with support for:
-  - Binaries in ExMaude's `priv/maude/bin/` (installed via `mix maude.install`;
-    the git checkout also carries platform binaries there for development —
-    the hex package does not, since Maude is GPL-licensed)
-  - System PATH detection
-  - Custom path configuration
+  `find/0` checks these candidates in order and returns `nil` if none is
+  usable. `path/0` raises with installation instructions in that case.
 
-  ## Fallback Chain
+    1. The application's `:maude_path` setting
+    2. The `MAUDE_PATH` environment variable
+    3. The platform-specific binary or `maude` in `priv/maude/bin/`
+    4. `maude` on the system `PATH`
 
-  Binary resolution follows this priority:
-
-  1. `Application.get_env(:ex_maude, :maude_path)` - Explicit config
-  2. `MAUDE_PATH` - Environment override
-  3. `priv/maude/bin/maude-{platform}` or `priv/maude/bin/maude` - Local
-     binary (development checkout or `mix maude.install`)
-  4. `System.find_executable("maude")` - System PATH
-  5. Raises error with install instructions
-
-  Configured and local candidates must resolve to regular files with an execute
-  permission bit. Symlinks to such files are accepted; directories are skipped.
-  Discovery is a usability check, not protection from concurrent filesystem changes.
-
-  ## Examples
-
-      # Get the Maude binary path
-      ExMaude.Binary.path()
-      #=> "/path/to/ex_maude/priv/maude/bin/maude-darwin-arm64"
-
-      # Check if a local binary is available
-      ExMaude.Binary.bundled?()
-      #=> true
-
-      # Get current platform
-      ExMaude.Binary.platform()
-      #=> "darwin-arm64"
-
+  Configured and local paths must resolve to regular files with execute
+  permission. Symlinks are allowed. The source checkout includes development
+  binaries. Hex users can install a local copy with `mix maude.install`.
+  Use `ExMaude.version/0` to query the selected executable.
   """
 
   @version "3.5.1"

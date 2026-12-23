@@ -1,21 +1,23 @@
 defmodule ExMaude.Verification.Version do
   @moduledoc """
-  Decodes a bounded opaque executable-version label without starting resources.
+  Reads the version label reported by an executable.
 
-  This preserves measured label bytes after stripping ASCII edge layout. It
-  does not enforce semantic versioning or authenticate the selected executable.
+  `decode/1` trims ASCII whitespace at the edges and preserves the remaining
+  bytes. The label can include build information and carries no proof of
+  executable identity.
   """
+
   alias ExMaude.Error
+
   @max_bytes 65_536
   @layout [32, 9, 10, 13]
 
   @doc """
-  Decodes nonempty UTF-8 version bytes with no NUL and at most 65536 bytes.
+  Decodes a nonempty UTF-8 version label with no NUL bytes.
 
-  Leading/trailing ASCII space, tab, CR and LF are removed. Interior bytes and
-  other Unicode characters remain exact. Missing/malformed labels return a
-  parse error; nonbinary arguments return validation errors; excess bytes
-  return response-too-large. This function performs no I/O or configuration.
+  Trims leading and trailing spaces, tabs, CR and LF. Invalid or empty
+  labels return a parse error. Non-binary inputs return a validation error.
+  Inputs over 64 KiB return `:response_too_large`.
   """
   @spec decode(binary()) :: {:ok, String.t()} | {:error, Error.t()}
   def decode(bytes) when is_binary(bytes) and byte_size(bytes) > @max_bytes,

@@ -1,46 +1,13 @@
 defmodule ExMaude.Result.Solution do
   @moduledoc """
-  A single solution from a Maude search operation.
+  One match in `ExMaude.Result.Search`.
 
-  Each solution represents a state that matches the search pattern,
-  along with the state number in the search graph and any variable
-  substitutions that make the pattern match.
+  `:number` gives the solution's position, starting at one. `:state_num`
+  identifies the state in the search graph. The optional `:term` holds the
+  matching term when supplied.
 
-  ## Structure
-
-    * `:number` - The solution number (1-indexed)
-    * `:state_num` - The state number in the search graph
-    * `:term` - The matching term (optional)
-    * `:substitution` - Map of variable names to their bound values
-
-  ## Variable Naming Conventions
-
-  Maude variables include their sort in the name for disambiguation:
-
-  | Variable | Description |
-  |----------|-------------|
-  | `X:Nat` | A natural number variable named X |
-  | `S:State` | A state variable named S |
-  | `L:List{Nat}` | A list of naturals variable named L |
-
-  When accessing substitutions, use the full variable name including sort:
-
-      solution.substitution["X:Nat"]  # Correct
-      solution.substitution["X"]      # Won't match
-
-  ## Substitution Format
-
-  The substitution map contains variable bindings parsed from Maude output:
-
-      Solution 1 (state 5)
-      X:Nat --> 42
-      Y:Bool --> true
-
-  Becomes:
-
-      %{"X:Nat" => "42", "Y:Bool" => "true"}
-
-  ## Examples
+  Substitution keys preserve the variable name as printed by Maude,
+  including the sort when present.
 
       solution = %ExMaude.Result.Solution{
         number: 1,
@@ -48,16 +15,7 @@ defmodule ExMaude.Result.Solution do
         substitution: %{"S:State" => "active"}
       }
 
-      # Access bindings
-      ExMaude.Result.Solution.get_binding(solution, "S:State")  #=> "active"
-
-      # Check if has bindings
-      ExMaude.Result.Solution.has_bindings?(solution)  #=> true
-
-  ## See Also
-
-    * `ExMaude.Result.Search` - Container for multiple solutions
-    * `ExMaude.Maude.search/4` - To perform searches
+      "active" = ExMaude.Result.Solution.get_binding(solution, "S:State")
   """
 
   alias ExMaude.Term

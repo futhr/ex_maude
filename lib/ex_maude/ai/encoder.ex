@@ -1,12 +1,7 @@
 defmodule ExMaude.AI.Encoder do
   @moduledoc """
-  Encodes Elixir AI rule structures into Maude syntax compatible with
-  the bundled `ai-rules.maude` module.
-
-  Companion to `ExMaude.IoT.Encoder`. Where the IoT encoder handles
-  Things, Properties, and Actions, this encoder handles Agents,
-  Capabilities, ToolInvocations, and richer predicates (capability,
-  budget, jurisdiction, authority).
+  Converts validated agent rules into terms for `ai-rules.maude`.
+  See `ExMaude.AI.Validator` for required fields and defaults.
 
   ## Type mapping
 

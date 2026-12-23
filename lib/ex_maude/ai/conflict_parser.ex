@@ -1,15 +1,12 @@
 defmodule ExMaude.AI.ConflictParser do
   @moduledoc """
-  Parses Maude conflict-detection output from `ai-rules.maude` into
-  Elixir structures.
+  Reads conflict sets produced by `ai-rules.maude`.
 
-  Companion to `ExMaude.IoT.ConflictParser`. Handles the additional
-  conflict types and the `aiConflictSingle` constructor (single-rule
-  conflicts like sovereignty violations and approval-gate bypasses).
+  `parse_result/1` checks the complete result. `parse_conflicts/1` extracts
+  findings from text. Pairwise findings carry two rule IDs. A single-rule
+  finding has `nil` in `:rule2`.
 
-  ## Maude output format
-
-  Maude returns AI conflicts in two shapes:
+  ## Maude output
 
       result AIConflictSet: noAIConflict
 

@@ -1,21 +1,16 @@
 defmodule ExMaude.AI.Validator do
   @moduledoc """
-  Validates AI rule structures before encoding to Maude.
+  Checks agent identifiers, predicates, tool invocations and capability
+  grants before `ExMaude.AI` encodes a rule for Maude.
 
-  Companion to `ExMaude.IoT.Validator`. Catches shape errors,
-  unsupported predicate types, and obviously-malformed values
-  before they reach the Maude port worker. Validation here is
-  cheap; rejecting at this layer avoids the cost of a Maude round
-  trip for a malformed rule.
-
-  An AI rule is a map with these required fields:
+  ## Required fields
 
     - `:id` — non-empty string
     - `:agent_id` — `{tenant_id :: String.t(), agent_name :: String.t()}`
-    - `:trigger` — predicate (see Encoder docs for predicate shapes)
+    - `:trigger` — predicate described in `ExMaude.AI.Encoder`
     - `:invocations` — list of tool invocations (may be empty)
 
-  Optional fields:
+  ## Optional fields
 
     - `:capability_grants` — list of `{:cap, name, shape}` or bare strings
     - `:authority_required` — non-negative integer (default 0)

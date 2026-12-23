@@ -1,23 +1,8 @@
 defmodule ExMaude.RealMaudeShutdownTest do
   @moduledoc """
-  Checks against a real Maude that nothing is left behind when the VM ends.
-
-  `ExMaude.PoolShutdownTest` makes the same check with a shell script in
-  place of Maude. A script cannot show how Maude itself behaves: what it does
-  while it rewrites, while it waits for a timer, and what becomes of the
-  processes it starts. Here every worker holds a real interpreter in one of
-  four states that the end of its input does not end:
-
-    * `spin` - a reduction that never ends
-    * `sleep` - an erewrite that waits for a timer, idle
-    * `meta` - an erewrite that waits for a second Maude process it started
-    * `shell` - the `ls` directive, waiting for the shell command it ran
-
-  Each case runs in its own VM, which then stops in an orderly way, halts,
-  crashes or is killed. Afterwards neither a worker's guard or bridge, nor
-  Maude, nor anything Maude started may exist.
-
-  This runs only where Maude is installed: `mix test --include integration`.
+  Checks process trees after a disposable VM stops, halts, crashes or receives
+  `SIGKILL`. Real Maude workers are rewriting or waiting for a timer, another
+  interpreter or a shell command when the VM exits.
   """
 
   use ExUnit.Case, async: true

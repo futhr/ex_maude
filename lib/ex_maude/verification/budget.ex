@@ -1,15 +1,16 @@
 defmodule ExMaude.Verification.Budget do
   @moduledoc """
-  Passive deadline arithmetic with an explicit monotonic clock observation.
+  Computes the time left for a bounded operation.
 
-  The absolute timestamp belongs to one caller VM. No clock is read here and
-  no worker, global configuration or telemetry is created. `:none` preserves
-  an omitted deadline's per-operation cap.
+  Pass the deadline and the current time in monotonic milliseconds from
+  the same VM. With `:none` as the deadline, the operation keeps its full
+  timeout.
   """
+
   @doc """
   Narrows a positive operation cap to the remaining absolute budget.
 
-  Exact or past expiry returns `{:error, :expired}`; malformed arguments return
+  A deadline at or before `now` returns `{:error, :expired}`. Invalid inputs return
   `{:error, :invalid}`. Signed integer timestamps are valid clock observations.
   """
   @spec remaining(pos_integer(), integer() | :none, integer()) ::

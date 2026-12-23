@@ -1,26 +1,19 @@
 defmodule ExMaude.IoT.Encoder do
   @moduledoc """
-  Encodes Elixir IoT rule structures into Maude syntax.
+  Converts validated IoT rules into terms for the bundled `CONFLICT-DETECTOR`
+  module. `ExMaude.IoT` runs `ExMaude.IoT.Validator` before encoding.
 
-  This module handles the conversion of Elixir maps and tuples representing
-  IoT rules, triggers, and actions into the corresponding Maude term syntax
-  expected by the CONFLICT-DETECTOR module.
-
-  ## Overview
-
-  The encoder transforms Elixir data structures into Maude's term syntax:
+  ## Values
 
   | Elixir Type | Maude Syntax |
   |-------------|--------------|
   | Rule map | `rule(id, thing, trigger, actions, priority)` |
   | Thing ID | `thing("device-id")` |
   | Boolean | `boolVal(true)` or `boolVal(false)` |
-  | Integer | `intVal("123")` |
-  | String | `strVal("value")` |
+  | Integer or float | `intVal("123")` or `intVal("3.14")` |
+  | String or non-boolean atom | `strVal("value")` |
 
   ## Trigger Encoding
-
-  Triggers are encoded into Maude comparison operators:
 
   | Elixir Trigger | Maude Syntax |
   |----------------|--------------|
@@ -34,7 +27,7 @@ defmodule ExMaude.IoT.Encoder do
 
   ## Action Encoding
 
-  Actions are encoded and joined with `;`:
+  The encoder joins actions with `;`.
 
   | Elixir Action | Maude Syntax |
   |---------------|--------------|
@@ -42,29 +35,6 @@ defmodule ExMaude.IoT.Encoder do
   | `{:set_env, "mode", "away"}` | `setEnv("mode", strVal("away"))` |
   | `{:invoke, "alarm", "trigger"}` | `invoke(thing("alarm"), "trigger")` |
 
-  ## Value Wrapping
-
-  All values are wrapped in type constructors per the Maude IoT module:
-
-  - Booleans → `boolVal(true)` or `boolVal(false)`
-  - Integers → `intVal("123")` (string representation)
-  - Floats → `intVal("3.14")` (string representation)
-  - Strings → `strVal("value")`
-  - Atoms → `strVal("atom_name")`
-
-  ## Usage
-
-  This module is typically used internally by `ExMaude.IoT.detect_conflicts/2`:
-
-      # Internal usage
-      {:ok, maude_syntax} = ExMaude.IoT.Encoder.encode_rules(rules)
-      # => {:ok, "rule(\\"r1\\", thing(\\"light\\"), always, nil, 1)"}
-
-  ## See Also
-
-  - `ExMaude.IoT` - High-level conflict detection API
-  - `ExMaude.IoT.Validator` - Rule validation before encoding
-  - `ExMaude.IoT.ConflictParser` - Parsing Maude output
   """
 
   @doc """

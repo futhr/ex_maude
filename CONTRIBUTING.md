@@ -31,12 +31,10 @@ mix test --include integration       # Run all tests including integration
 
 ## Running Stress Tests
 
-`mix test.stress` runs a randomized workload against every backend that is
-built, each in its own VM, with a fake interpreter that records what it
-receives. Callers are killed, time out and crash their interpreter while workers
-are killed and suspended. The run fails if an interpreter received a command
-that its caller was told had not run, if a command ran twice, if a session was
-reused after an unseen result, or if a process or thread was left behind.
+`mix test.stress` runs each built backend in a disposable VM. A fake
+interpreter journals commands while callers time out, workers stall and
+processes exit. The test checks for duplicate or unexpected commands, reuse
+of a session after a lost reply and surviving processes or threads.
 
 ```bash
 mix test.stress                      # Two seconds per phase
@@ -48,8 +46,8 @@ Run it after changing a backend, the pool or `lib/ex_maude/dispatch.ex`.
 
 ## Interpreter Ownership Tests
 
-Three layers check that no interpreter outlives its worker or the VM. Run them
-after changing `c_src`, a backend's start or stop path, or `ExMaude.Guard`.
+Run these checks after changes to `c_src`, `ExMaude.Guard` or worker startup
+and shutdown.
 
 ```bash
 make -C c_src test                  # The guard and the bridge's waits, in C
@@ -58,10 +56,10 @@ mix test.nif && mix test.cnode      # The same for the other two backends
 mix test --include integration test/ex_maude/real_maude_shutdown_test.exs
 ```
 
-The first prints two notes on macOS, where a killed guard and a process that
-left its group cannot be ended. Both are checked on Linux. The last command
-needs Maude and holds real interpreters in four states: rewriting, waiting for a
-timer, waiting for a second Maude process, and waiting for a shell command.
+Linux also tests guard death and descendants that leave the process group.
+The unguarded stop tests cover the direct child only. The Maude integration
+suite exercises active rewriting and waits for a timer, another interpreter
+or a shell command.
 
 A test that records which processes a worker started uses
 `ExMaude.OSProcess.tree/1`, because a guarded worker's own process is the guard

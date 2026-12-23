@@ -1,43 +1,16 @@
 defmodule ExMaude.Parser do
   @moduledoc """
-  Parser for Maude command output.
+  Reads Maude result lines, search solutions, diagnostics and module listings.
 
-  This module provides functions to parse various Maude command outputs
-  into structured Elixir data. It handles the text-based responses from
-  Maude and converts them into maps, lists, and tuples that are easier
-  to work with in Elixir.
+  `parse_result/1` preserves the sort or kind. `parse_backend_response/1`
+  returns the value in the form used by `ExMaude.reduce/3`.
 
-  ## Supported Output Formats
-
-  The parser handles several types of Maude output:
-
-    * **Reduction/Rewrite results** - `result Type: value` format
-    * **Search solutions** - Multiple solutions with substitutions
-    * **Error messages** - Warnings and errors from Maude
-    * **Module listings** - Lists of loaded modules
-    * **Term parsing** - Basic AST representation of Maude terms
-
-  ## Usage
-
-  This module is primarily used internally by `ExMaude.Maude` and `ExMaude.Server`,
-  but can be used directly for custom output parsing:
-
-      # Parse a reduce result
       {:ok, "42", "Nat"} = ExMaude.Parser.parse_result("result Nat: 42")
+      {:ok, "42"} = ExMaude.Parser.parse_backend_response("result Nat: 42")
 
-      # Parse search output
-      solutions = ExMaude.Parser.parse_search_results(maude_output)
-
-      # Check for errors in output
-      :ok = ExMaude.Parser.parse_errors(clean_output)
-      {:error, issues} = ExMaude.Parser.parse_errors("Error: bad input")
-
-  ## Limitations
-
-  The term parser (`parse_term/1`) provides basic parsing but does not handle
-  all Maude syntax or module-defined operator precedence. Nested prefix
-  applications and quoted arguments are supported. Use Maude's own `parse`
-  command when the module's full grammar is required.
+  `parse_term/1` handles nested prefix applications and quoted arguments.
+  Use `ExMaude.parse/3` when parsing depends on a module's operator declarations
+  or precedence rules.
   """
 
   @doc """
@@ -101,12 +74,7 @@ defmodule ExMaude.Parser do
   @doc """
   Parses a backend's raw command output into the public response shape.
 
-  This is the single source of truth for how Maude's text output is turned
-  into `{:ok, value}` / `{:error, %ExMaude.Error{}}` — every backend should
-  funnel its stdout through this helper to keep the public contract stable.
-
-  The input is the text emitted between two `Maude>` prompts, with the
-  trailing prompt already stripped.
+  Pass the text between two `Maude>` prompts, with the prompts removed.
 
   ## Examples
 

@@ -1,18 +1,7 @@
 defmodule ExMaude.Result.Reduction do
   @moduledoc """
-  Result of a Maude reduce operation.
-
-  This struct is useful when an application has raw, verbose Maude output and
-  wants the normalized term together with rewrite and timing statistics.
-  `ExMaude.reduce/3` itself returns only the normalized term string.
-
-  ## Maude Output Format
-
-  The parser expects Maude's standard reduction output format:
-
-      reduce in NAT : 1 + 2 + 3 .
-      rewrites: 3 in 0ms cpu (0ms real) (~ rewrites/second)
-      result Nat: 6
+  A normalized term with the rewrite count and timing from verbose Maude
+  output. `ExMaude.reduce/3` returns the normalized term string directly.
 
   ## Examples
 

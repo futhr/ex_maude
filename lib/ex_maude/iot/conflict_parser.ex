@@ -1,29 +1,11 @@
 defmodule ExMaude.IoT.ConflictParser do
   @moduledoc """
-  Parses Maude conflict detection output into Elixir structures.
+  Reads conflict sets produced by the bundled IoT model.
 
-  This module handles extracting conflict information from Maude's output format,
-  including balanced parenthesis parsing for nested conflict expressions.
-
-  ## Overview
-
-  After Maude processes a conflict detection command, it returns output in a
-  specific format. This module parses that output into structured Elixir maps.
-
-  ## Maude Output Format
-
-  Maude returns conflict information in this format:
-
-      result ConflictSet: noConflict
-
-      result ConflictSet: conflict(stateConflict,
-        rule("motion-light", ...),
-        rule("night-mode", ...),
-        "Both rules modify the same property with different values")
-
-  Multiple conflicts are separated by `|`:
-
-      conflict(...) | conflict(...) | conflict(...)
+  `ExMaude.IoT` uses `parse_result/1` to check the entire result. Malformed
+  or unreduced expressions return an error. `parse_conflicts/1` extracts
+  individual findings from text and can skip malformed expressions, so an
+  empty list from that function alone cannot establish that a run succeeded.
 
   ## Conflict Types
 
@@ -38,8 +20,6 @@ defmodule ExMaude.IoT.ConflictParser do
 
   ## Parsed Output
 
-  Each conflict is parsed into a map:
-
       %{
         type: :state_conflict,
         rule1: "motion-light",
@@ -47,35 +27,6 @@ defmodule ExMaude.IoT.ConflictParser do
         reason: "Both rules modify the same property with different values"
       }
 
-  ## Parsing Algorithm
-
-  The parser uses balanced parenthesis tracking to handle nested expressions:
-
-  1. Locate `conflict(` markers in the output
-  2. Track parenthesis depth to find matching close paren
-  3. Extract conflict type, rule IDs, and reason from each conflict
-  4. Deduplicate results (Maude may report same conflict multiple ways)
-
-  ## Edge Cases
-
-  - Returns empty list `[]` for `noConflict` output
-  - Returns empty list for output without `conflict(` markers
-  - Skips malformed conflict expressions that can't be parsed
-  - Handles whitespace and newlines in Maude output
-
-  ## Usage
-
-  This module is used internally by `ExMaude.IoT.detect_conflicts/2`:
-
-      # Internal usage
-      conflicts = ExMaude.IoT.ConflictParser.parse_conflicts(maude_output)
-      # => [%{type: :state_conflict, rule1: "r1", rule2: "r2", reason: "..."}]
-
-  ## See Also
-
-  - `ExMaude.IoT` - High-level conflict detection API
-  - `ExMaude.IoT.Encoder` - Encoding rules to Maude syntax
-  - [AutoIoT Paper](https://arxiv.org/abs/2411.10665) - Conflict type definitions
   """
 
   @type conflict_type :: :state_conflict | :env_conflict | :state_cascade | :state_env_cascade

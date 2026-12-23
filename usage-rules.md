@@ -198,75 +198,42 @@ bytes, retiring the worker rather than silently replacing those bytes.
 | `:cnode` | Uses a C bridge and Erlang distribution. Requires `epmd` and the compiled bridge; benchmark it against Port for the target workload. |
 | `:nif` | Native code drives the Maude subprocess through pipes. A native crash can crash the VM even though Maude itself remains a subprocess. |
 
-Command timeouts count from the call to the worker. A command that expires or
-loses its caller before it reaches Maude is never sent; its timeout error has
-`dispatched: false` in `details`. If the caller of a running command dies, the
-worker is replaced at once, because the session may have changed. Pass
-`:deadline_ms`, a `System.monotonic_time(:millisecond)` timestamp, to bound the
-wait for a worker and the command together.
+### Deadlines and retries
 
-A call that fails with a timeout, a crash or an oversized response returns after
-its worker has stopped, so the pool never hands that worker out again. A worker
-can also stop before it has seen a command, for example because its previous
-caller died. `ExMaude.Maude` then runs the command on another worker, inside the
-same wait for a worker. It never repeats a command that may have reached Maude:
-a worker that was killed or crashed returns a `:pool_error`.
+The command timeout starts at worker submission and includes queue time.
+Pool checkout has a separate allowance. To cap both, pass `:deadline_ms`
+as an absolute `System.monotonic_time(:millisecond)` value on the caller's VM.
+Allow additional time for error delivery and worker shutdown.
 
-A Port worker that receives a command while it runs another one queues it. This
-happens when `load_file/2` or `load_module/2`, which reach every worker, meet a
-command on a checked-out worker. The queued command's deadline keeps running.
+- A timeout with `details: %{dispatched: false}` means the request expired
+  before dispatch. The worker can keep its session.
+- A timeout without that flag leaves delivery uncertain. If a command
+  reached Maude, a lost caller, a late result or a missing acknowledgement
+  retires the session. Avoid retrying commands with side effects.
+- `ExMaude.Maude` retries a checkout only when the worker stopped before
+  admitting the command. Retries share the original checkout allowance.
+- `load_file/2` and `load_module/2` reach checked-out workers too. A load
+  queued behind a long-running command can expire before it runs.
 
-### When the VM goes away
+### Interpreter shutdown
 
-Stopping a pool waits for its workers, for up to 6.5 seconds. An orderly VM stop
-therefore leaves no interpreter running, including one that is busy with a
-command.
+Port and NIF workers use `maude_guard` by default when available. The C-Node
+bridge handles its own process group. Check `ExMaude.Guard.available?/0` at
+boot or use `config :ex_maude, guard: :required` to fail startup if the
+helper cannot run.
 
-The VM never signals an operating-system process. When it halts, crashes or is
-killed it only closes its pipes, and a Maude that is rewriting does not read
-them. ExMaude therefore starts each interpreter behind a small helper,
-`maude_guard`, that kills the interpreter's whole process group as soon as the
-VM's end of the pipe closes. The C-Node bridge does the same for the Maude it
-starts. See `ExMaude.Guard`.
-
-| How the VM ends | With the guard | Without it |
+| Exit | Guarded worker or C-Node | Unguarded Port or NIF |
 |---|---|---|
-| `System.stop/1`, application stop | Nothing is left | Nothing is left |
-| `System.halt/1`, the end of `mix run` or `mix test` | Nothing is left | A busy interpreter keeps running |
-| Crash, `SIGKILL`, out-of-memory kill | Nothing is left | A busy interpreter keeps running |
+| Application stop or `System.stop/1` | Ends Maude's process group | Targets the direct child only |
+| Halt, crash or VM `SIGKILL` | Ends the group when the VM pipe closes | A busy interpreter and its children can survive |
 
-"Nothing" includes processes that Maude started: the shell of an `ls` directive
-and meta-interpreters in their own process.
-
-The guard is compiled with the package when a C compiler and Make are present.
-Check it at boot, or make its absence a start failure:
-
-```elixir
-ExMaude.Guard.available?()
-
-config :ex_maude, guard: :required   # true (default) | false | :required
-```
-
-Limits you should know:
-
-- **macOS** has no way to end a process when its parent dies. If the guard
-  itself is killed with `SIGKILL`, its interpreter stays. A process that moves
-  to a session of its own, as a PTY wrapper's child does, is not in the guard's
-  process group; it ends only because it loses its terminal. Linux has neither
-  limit.
-- **Windows** has no guard.
-- **Without the guard**, a NIF interpreter also inherits the VM's open
-  descriptors, including the pipes that other workers' helpers watch. A busy
-  one that outlives the VM keeps a C-Node bridge of the same VM from noticing.
-  A worker that runs unguarded without `guard: false` logs one warning.
-- A VM that writes a crash dump closes its pipes only when the dump is
-  written. Set `ERL_CRASH_DUMP_SECONDS` to bound that.
-- Give the VM more than the pool's 6.5 seconds between the stop signal and the
-  kill: `terminationGracePeriodSeconds`, Fly's `kill_timeout` or systemd's
-  `TimeoutStopSec`. With systemd, `KillMode=mixed` signals only the VM, so
-  interpreters are not ended behind the workers' backs during a stop.
-- C-Node commands may now run longer than the node's tick time. The bridge
-  answers ticks during a command.
+- Allow more than 6.5 seconds for pool shutdown before forcing VM exit.
+  Writing a crash dump can delay pipe closure.
+- On macOS, a descendant that creates a separate session can escape the
+  group. Killing the guard itself can also leave Maude running. Linux adds
+  parent-death signaling and orphan adoption. Windows has no guard.
+- An unguarded NIF child can inherit open descriptors and delay shutdown
+  of other helpers. See `ExMaude.Guard` for build and deployment options.
 
 ### Maude code can run shell commands
 
@@ -294,8 +261,8 @@ concurrent commands than schedulers delay both. Keep the total of
 `pool_size + pool_max_overflow` over all NIF pools below that number.
 
 - On shutdown, stop the NIF pools, then call `ExMaude.Backend.NIF.drain/1`. It
-  waits until every interpreter is reaped and refuses new ones until the VM
-  restarts. After an abrupt halt the guard ends the interpreters instead.
+  refuses new interpreters until the VM restarts. Check for
+  `{:error, {:pending, count}}` if cleanup exceeds the drain timeout.
 - Restart the VM to upgrade the native library. In-place upgrades are not
   supported. Do not purge the NIF modules in a running VM.
 

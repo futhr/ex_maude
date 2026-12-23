@@ -1,10 +1,8 @@
 defmodule ExMaude.IoT do
   @moduledoc """
-  IoT rule conflict detection using a Maude equational model.
-
-  This module evaluates IoT automation rules with the bundled Maude model. Its
-  four checks are inspired by conflict categories in the AutoIoT paper
-  (arxiv.org/abs/2411.10665):
+  Checks pairs of IoT automation rules for conflicting writes and cascades.
+  The bundled Maude model uses four categories inspired by
+  [AutoIoT](https://arxiv.org/abs/2411.10665).
 
   ## Conflict Types
 

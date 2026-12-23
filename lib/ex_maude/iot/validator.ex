@@ -1,34 +1,17 @@
 defmodule ExMaude.IoT.Validator do
   @moduledoc """
-  Validates IoT rule structures before conflict detection.
+  Checks IoT rules before `ExMaude.IoT` sends them to Maude.
 
-  This module provides validation for IoT rules, triggers, and actions
-  before they are sent to Maude for conflict detection. Validation catches
-  structural errors early with meaningful error messages.
+  `validate_rule/1` returns `:ok` or a list of errors in `{:error, errors}`.
+  `validate_rules/1` also checks for duplicate IDs and groups errors by rule.
 
-  ## Overview
+  ## Rule fields
 
-  Validation is performed automatically by `ExMaude.IoT.detect_conflicts/2`,
-  but can also be called directly to check rules before submission:
+  Each rule needs `:id`, `:thing_id`, `:trigger` and `:actions`. The optional
+  `:priority` is a non-negative integer and defaults to `1`. Trigger nesting
+  is limited to ten levels.
 
-      :ok = ExMaude.IoT.Validator.validate_rule(rule)
-      {:error, errors} = ExMaude.IoT.Validator.validate_rule(%{})
-
-  ## Required Rule Fields
-
-  Every rule must have the following fields:
-
-  | Field | Type | Description |
-  |-------|------|-------------|
-  | `:id` | `String.t()` | Unique rule identifier |
-  | `:thing_id` | `String.t()` | Target device identifier |
-  | `:trigger` | `trigger()` | Condition that activates the rule |
-  | `:actions` | `[action()]` | List of actions to execute |
-  | `:priority` | `integer()` | Optional priority (default: 1) |
-
-  ## Trigger Validation
-
-  Valid trigger formats:
+  ## Triggers
 
   - `{:prop_eq, property, value}` - Property equals value
   - `{:prop_gt, property, number}` - Property greater than number
@@ -43,42 +26,13 @@ defmodule ExMaude.IoT.Validator do
   - `{:or, trigger, trigger}` - Logical OR
   - `{:not, trigger}` - Logical NOT
 
-  ## Action Validation
-
-  Valid action formats:
+  ## Actions
 
   - `{:set_prop, thing_id, property, value}` - Set device property
   - `{:set_env, property, value}` - Set environment variable
   - `{:invoke, thing_id, action_name}` - Invoke device action
 
-  ## Depth Limiting
-
-  Nested triggers (`:and`, `:or`, `:not`) are limited to a maximum depth
-  of 10 to prevent infinite recursion and stack overflow.
-
-  ## Error Messages
-
-  Validation errors are returned as a list of human-readable strings:
-
-      {:error, [
-        "missing required field: id",
-        "missing required field: trigger",
-        "invalid action format"
-      ]}
-
-  ## Batch Validation
-
-  Use `validate_rules/1` to validate multiple rules at once:
-
-      case ExMaude.IoT.Validator.validate_rules(rules) do
-        :ok -> proceed()
-        {:error, %{"rule-1" => ["invalid trigger format"]}} -> handle_errors()
-      end
-
-  ## See Also
-
-  - `ExMaude.IoT` - High-level conflict detection API
-  - `ExMaude.IoT.Encoder` - Encoding validated rules to Maude syntax
+  See `ExMaude.IoT.Encoder` for the corresponding Maude terms.
   """
 
   @max_trigger_depth 10

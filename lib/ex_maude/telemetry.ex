@@ -1,19 +1,14 @@
 defmodule ExMaude.Telemetry do
   @moduledoc """
-  Telemetry events for ExMaude.
+  Events for Maude operations, pool checkouts and worker lifecycles.
 
-  ExMaude uses the standard `:telemetry` library to emit events that can be
-  consumed by monitoring tools, custom handlers, or exported to Prometheus,
-  OpenTelemetry, and other observability platforms.
+  Handlers run synchronously in the emitting process. Keep them short.
+  Command start handlers consume the command budget. Workers wait for the
+  caller to acknowledge a result before emitting completion telemetry. A call
+  can return before the worker's completion handler runs.
 
-  ## Event Conventions
-
-  All events follow standard conventions compatible with `telemetry_metrics`,
-  Prometheus exporters, and OpenTelemetry:
-
-  - **Measurements** are always numeric values (durations in native time units)
-  - **Metadata** contains atoms for tags/labels (`:ok` or `:error`, not booleans)
-  - **Event names** follow `[:app, :component, :action, :phase]` pattern
+  Durations use native time units. Use `System.convert_time_unit/3` to
+  convert them for display.
 
   ## Events
 
@@ -42,8 +37,8 @@ defmodule ExMaude.Telemetry do
 
   `[:ex_maude, :server, :start]`
   - Metadata also includes `%{maude_path: String.t, guarded: boolean}`.
-    `guarded` says whether the interpreter ends with the VM however the VM
-    ends; see `ExMaude.Guard`.
+    `guarded` indicates process-group cleanup by a guard or C bridge.
+    See `ExMaude.Guard` for platform limits.
   - Emitted when a worker's Maude process is ready. Also fires when the pool
     replaces a worker after a timeout or crash.
 
@@ -67,8 +62,8 @@ defmodule ExMaude.Telemetry do
     - `:timeout` - the deadline passed while Maude was running
     - `:caller_lost` - the calling process exited. The worker stops if the
       command had been sent.
-    - `:late_completion` - the result came more than half a second after the
-      deadline. The caller receives a timeout error and the worker stops.
+    - `:late_completion` - the result missed its deadline or the caller
+      did not acknowledge receipt in time. The worker stops.
     - `:response_too_large` or `:transport_error`
   - `:pid` identifies a process. Do not use it as a metric label.
 

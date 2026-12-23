@@ -1,52 +1,28 @@
 defmodule ExMaude.Pool do
   @moduledoc """
-  Poolboy-based pool of Maude server processes.
+  Supervises a pool of persistent Maude sessions.
 
-  This module manages a pool of backend workers (Port, C-Node, or NIF), providing:
-  - Automatic worker checkout/checkin
-  - Connection pooling for concurrent operations
-  - Worker supervision and restart
+  Add `child_spec/1` to the host application's supervision tree. Each worker
+  owns one interpreter. `:pool_size` sets the number of permanent workers and
+  `:pool_max_overflow` limits extra workers during bursts.
 
-  ## Configuration
+      config :ex_maude, backend: :port, pool_size: 4, pool_max_overflow: 2
 
-      config :ex_maude,
-        backend: :port,         # :port | :cnode | :nif
-        pool_size: 4,           # Number of Maude processes
-        pool_max_overflow: 2    # Extra workers under load
+  `ExMaude` checks out a worker for each command. Use `transaction/2` when
+  consecutive commands must share a session. The callback receives a worker
+  PID and releases the checkout when it returns or raises.
 
-  ## Usage
-
-  The pool is typically accessed via `ExMaude.Maude` rather than directly:
-
-      # Checkout, execute, and checkin automatically
       ExMaude.Pool.transaction(fn worker ->
-        ExMaude.Server.execute(worker, "reduce in NAT : 1 + 2 .")
+        with {:ok, _} <- ExMaude.Server.execute(worker, "select NAT .") do
+          ExMaude.Server.execute(worker, "show module .")
+        end
       end)
 
-  ## Architecture
+  Session changes persist after check-in. A broadcast can reach checked-out
+  workers between commands. Use a dedicated worker for isolated state.
 
-  ```
-  ExMaude.Pool (Poolboy)
-      │
-      ├── Worker 1 (Backend.impl()) ─── Maude Process 1
-      ├── Worker 2 (Backend.impl()) ─── Maude Process 2
-      ├── Worker 3 (Backend.impl()) ─── Maude Process 3
-      └── Worker 4 (Backend.impl()) ─── Maude Process 4
-  ```
-
-  ## Telemetry
-
-  This module emits the following telemetry events:
-
-  - `[:ex_maude, :pool, :checkout, :start]` - Emitted when checkout begins
-  - `[:ex_maude, :pool, :checkout, :stop]` - Emitted when checkout completes
-
-  Measurements include `:duration` in native time units.
-  Metadata includes `:pool` and `:backend` (`:unknown` until a worker is acquired).
-  The stop event reports the selected worker backend and `:result` (`:ok` or `:error`),
-  and is emitted before the transaction callback runs.
-
-  See `ExMaude.Telemetry` for full event documentation and integration examples.
+  The checkout timeout only limits the wait for a worker. Commands have
+  separate timeouts. See `ExMaude.Telemetry` for checkout events.
   """
 
   alias ExMaude.{Backend, Error}

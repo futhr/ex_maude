@@ -433,27 +433,37 @@ worker's backend. All three backends run Maude in a separate OS process.
 
 | Backend | Transport | Notes |
 |---------|-----------|-------|
-| **Port** | Erlang Port over pipes | Default; no ExMaude native extension required |
+| **Port** | Erlang Port over pipes | Default, no NIF required |
 | **C-Node** | Erlang distribution to a C bridge | Requires `epmd` and the compiled bridge |
-| **NIF** | Rustler NIF driving subprocess pipes | Rust runs in-BEAM; a native crash can crash the VM. Each running command occupies a dirty I/O scheduler shared with file operations |
+| **NIF** | Rustler NIF driving subprocess pipes | Shares dirty I/O schedulers with file operations. A native crash can terminate the VM |
 
-### Interpreters do not outlive the VM
+### Deadlines and shutdown
 
-The Erlang VM never signals an operating-system process. When it halts, crashes
-or is killed, it only closes its pipes, and a Maude that is rewriting does not
-read them. Port and NIF workers therefore start Maude behind `maude_guard`, a
-small C helper that kills the interpreter's process group when the VM's end of
-the pipe closes. The C-Node bridge applies the same rule to the Maude it starts.
-Processes that Maude started go with it.
+A command's `:timeout` includes time queued at a worker. To include pool
+checkout, set an absolute deadline on the caller's monotonic clock.
 
 ```elixir
-ExMaude.Guard.available?()            # is the helper built and runnable here?
-config :ex_maude, guard: :required    # refuse to run without it
+deadline = System.monotonic_time(:millisecond) + 2_000
+ExMaude.reduce("NAT", "1 + 2", deadline_ms: deadline)
 ```
 
-The helper needs a C compiler at build time. Without one, workers start Maude
-directly and a VM that exits abruptly can leave busy interpreters behind. See
-`ExMaude.Guard` for what each platform guarantees.
+A timeout with `details: %{dispatched: false}` means the command never reached
+Maude. Other timeouts can follow a change to the session. Avoid automatically
+retrying commands with side effects.
+
+Port and NIF workers use `maude_guard` when available. It watches a pipe from
+the VM and kills Maude's process group when the pipe closes. The C-Node bridge
+provides its own cleanup. To require the helper for Port and NIF workers, set
+the following in `config/config.exs`.
+
+```elixir
+config :ex_maude, guard: :required
+```
+
+Without the helper, an orderly stop targets only the direct child. Descendants
+can survive, and an abrupt VM exit can also leave Maude running. Check
+`ExMaude.Guard.available?/0` in the deployed environment. See `ExMaude.Guard`
+for platform limits.
 
 ## Development
 

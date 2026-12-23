@@ -1,31 +1,20 @@
 defmodule ExMaude.Backend do
   @moduledoc """
-  Behaviour for ExMaude communication backends.
+  Defines the callbacks for a worker that owns a single Maude session.
 
-  All backends must implement this behaviour to be used
-  interchangeably by the ExMaude API. This enables swapping
-  between different communication strategies:
+  Choose a backend before starting a pool. `impl/0` reads the application
+  setting and `available?/1` checks local backend support.
 
-    * `:port` - Erlang Port over pipes (default)
-    * `:cnode` - C bridge over Erlang distribution
-    * `:nif` - Rustler NIF managing subprocess pipes
+    * `ExMaude.Backend.Port` uses an Erlang port (default).
+    * `ExMaude.Backend.CNode` uses a C bridge and Erlang distribution.
+    * `ExMaude.Backend.NIF` uses Rustler and dirty I/O schedulers.
 
-  ## Configuration
+  Configure the default in `config/config.exs`.
 
-      config :ex_maude,
-        backend: :port  # :port | :cnode | :nif
+      config :ex_maude, backend: :port
 
-  ## Example
-
-      # Get the configured backend module
-      backend = ExMaude.Backend.impl()
-
-      # Start a worker
-      {:ok, server} = backend.start_link([])
-
-      # Execute a command
-      {:ok, result} = backend.execute(server, "reduce in NAT : 1 + 2 .")
-
+  All three run Maude in a separate process. See `ExMaude.Guard` for
+  shutdown behavior and platform limits.
   """
 
   @type command :: String.t()
@@ -51,7 +40,8 @@ defmodule ExMaude.Backend do
 
   ## Options
 
-    * `:timeout` - Maximum time to wait in ms
+    * `:timeout` limits command execution and worker queue time in milliseconds.
+    * `:deadline_ms` caps the timeout at an absolute monotonic millisecond timestamp.
 
   """
   @callback execute(server :: GenServer.server(), command(), keyword()) :: result()

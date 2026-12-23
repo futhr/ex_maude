@@ -1,18 +1,10 @@
 defmodule ExMaude.AI do
   @moduledoc """
-  AI rule conflict detection using a Maude equational model.
-
-  Companion to `ExMaude.IoT`. Where `ExMaude.IoT` analyzes physical-
-  IoT automation rules over Things, Properties, and Actions, this
-  module analyzes AI-generated automation rules over Agents,
-  Capabilities, ToolInvocations, and richer predicates (capability,
-  budget, jurisdiction, authority, approval).
-
-  Targets the bundled `priv/maude/ai-rules.maude` template.
+  Checks automation rules for conflicts involving agents, capabilities,
+  tool calls and approvals. The checks run against the bundled
+  `priv/maude/ai-rules.maude` model.
 
   ## Conflict types
-
-  Seven conflict types are detected:
 
     1. `:tool_call_conflict` — same agent, same tool, conflicting
        required arguments

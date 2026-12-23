@@ -1,28 +1,13 @@
 defmodule ExMaude.Term do
   @moduledoc """
-  Structured representation of a Maude term.
+  A Maude value and its sort, with optional module and original output.
 
-  This module provides a rich type for representing Maude terms in Elixir,
-  including their value, sort (type), and optionally the module they came from.
+  `parse/2` keeps the printed value as a string. Use the conversion functions
+  when an application needs an Elixir number or boolean.
 
-  ## Structure
-
-  A term contains:
-
-    * `:value` - The string representation of the term's value
-    * `:sort` - The Maude sort (type) of the term
-    * `:module` - The module the term belongs to (optional)
-    * `:raw` - The raw output from Maude (for debugging)
-
-  ## Examples
-
-      # Parse a reduction result
       {:ok, term} = ExMaude.Term.parse("result Nat: 42")
-      term.value   #=> "42"
-      term.sort    #=> "Nat"
-
-      # Create directly
-      term = %ExMaude.Term{value: "true", sort: "Bool"}
+      "Nat" = term.sort
+      "42" = term.value
   """
 
   @enforce_keys [:value, :sort]

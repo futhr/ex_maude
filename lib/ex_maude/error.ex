@@ -1,9 +1,10 @@
 defmodule ExMaude.Error do
   @moduledoc """
-  Structured error types for ExMaude operations.
+  Errors returned by Maude commands, worker pools and verification runs.
 
-  This module provides rich error representations that make it easier
-  to handle and display Maude errors in Elixir applications.
+  Match on `:type` to handle a failure and use `:message` for display. A
+  timeout with `details: %{dispatched: false}` means the command never reached
+  Maude. Other timeouts can follow a change to the session.
 
   ## Error Types
 

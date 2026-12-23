@@ -8,19 +8,9 @@ defmodule ExMaude.Maude do
       {:ok, "6"} = ExMaude.Maude.reduce("NAT", "1 + 2 + 3")
       {:ok, output} = ExMaude.Maude.execute("show module NAT .")
 
-  ## Telemetry
-
-  This module emits the following telemetry events:
-
-  - `[:ex_maude, :command, :start]` - Emitted when a command starts
-  - `[:ex_maude, :command, :stop]` - Emitted when a command completes
-  - `[:ex_maude, :command, :exception]` - Emitted when a command raises
-
-  Metadata includes `:operation` (`:reduce`, `:rewrite`, `:search`, `:execute`,
-  `:parse`, `:load_file`, `:ensure_file_loaded`, `:load_module`) and `:module`
-  (the Maude module name).
-
-  See `ExMaude.Telemetry` for full event documentation and integration examples.
+  Commands can use different workers. Use `ExMaude.Pool.transaction/2` to
+  keep a sequence on the same worker. See `ExMaude.Telemetry` for operation
+  timing and worker events.
   """
 
   alias ExMaude.{Command, Config, Dispatch, Error, Parser, Pool, Preloads, Server, Telemetry}
@@ -144,22 +134,16 @@ defmodule ExMaude.Maude do
   @doc """
   Ensures every current worker has loaded the current contents of a file.
 
-  `load_file/2` broadcasts to every worker on every call, including workers
-  currently checked out serving other reductions — those loads fail, so N
-  concurrent callers mostly see `:load_error` even though the file is fine.
+  Concurrent calls share a per-node lock. Once every current worker has
+  recorded the file's digest, subsequent calls skip the broadcast until the
+  contents or the worker set changes. Use `load_file/2` to force a reload.
 
-  This returns `:ok` if the file's current content digest is recorded for every
-  current worker. Loading different contents replaces the previous identity,
-  so restoring an earlier version loads that version again. Otherwise it loads
-  inside a per-node lock, re-checking after acquiring it. Prefer it on any path
-  that can run concurrently.
+  Loads can queue behind a command on a checked-out worker and time out.
+  Configure `:preload_modules` for files every worker needs at startup.
 
-  A residual race remains if a *new* module is loaded while a long-running
-  command holds a worker; `:preload_modules` avoids it for known modules.
-  Loads are not atomic across workers. Keep source files stable while loading;
-  identities do not cover relative imports or modules redefined by other files
-  or raw commands. Explicitly reload when those dependencies change.
-
+  Broadcasts can succeed on only some workers. Keep files stable while
+  loading and reload explicitly after changing imports or redefining modules
+  through other files or raw commands.
   ## Options
 
     * `:pool` — Registered pool name (default: `:ex_maude_pool`)

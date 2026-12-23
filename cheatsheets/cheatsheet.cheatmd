@@ -127,10 +127,13 @@ not determine application latency.
 
 | Timeout | Bounds |
 | ------- | ------ |
-| command `:timeout` | one Maude command; on expiry the worker **restarts** |
+| command `:timeout` | worker queue and command execution |
 | command `:deadline_ms` | waiting for a worker plus the command, as a monotonic timestamp |
 | `Pool.transaction` `:checkout_timeout` | the wait for a free worker |
-| `Pool.broadcast` `:timeout` | per-worker budget; keep it ≥ the command timeout |
+| `Pool.broadcast` `:timeout` | per-worker budget including the callback |
+
+A timeout with `details: %{dispatched: false}` means Maude never received
+the command. A timeout after dispatch retires the session.
 
 ## Conflict detection
 {: .col-2}

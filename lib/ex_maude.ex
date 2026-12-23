@@ -27,9 +27,19 @@ defmodule ExMaude do
         pool_size: 4,                  # Worker processes
         pool_max_overflow: 2,          # Extra workers under load
         timeout: 5_000,                # Default command timeout
+        guard: true,                   # See ExMaude.Guard
+        max_response_bytes: 16_777_216,
         use_pty: false,                # PTY wrapper opt-in (Port backend only)
         preload_modules: [],           # Modules loaded when workers start
         telemetry_include_commands: false
+
+  ## Command deadlines
+
+  `:timeout` starts when the command is submitted to a worker. To include
+  pool checkout, pass `deadline_ms: System.monotonic_time(:millisecond) + 5_000`.
+  A timeout with `details: %{dispatched: false}` means the command was never
+  sent. Other timeouts can leave the outcome unknown. Cleanup can extend the
+  time it takes for a call to return.
 
   ## Backends
 
@@ -38,9 +48,9 @@ defmodule ExMaude do
 
   | Backend | Transport | Notes |
   |---------|-----------|-------|
-  | `:port` | Erlang Port over pipes | Default; no ExMaude native extension required |
+  | `:port` | Erlang Port over pipes | Default, no NIF required |
   | `:cnode` | Erlang distribution to a C bridge | Needs epmd and the compiled bridge |
-  | `:nif` | Rustler NIF driving subprocess pipes | Rust runs inside the BEAM; a native crash can crash the VM |
+  | `:nif` | Rustler NIF driving subprocess pipes | A native crash can terminate the VM |
 
   """
 
