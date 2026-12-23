@@ -10,5 +10,4 @@ Checks: >
   portability-*
 WarningsAsErrors: '*'
 HeaderFilterRegex: '^.*/c_src/'
-SystemHeaders: false
 ...

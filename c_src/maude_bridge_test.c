@@ -33,6 +33,8 @@ static void test_linear_response_scan(void) {
   }
 
   close(descriptors[1]);
+  /* The Linux wait loop reaps exited children other than the interpreter. */
+  maude.pid = writer;
   maude.stdout_fd = descriptors[0];
   size_t size = 128 * 1024;
   size_t capacity = 0;
@@ -48,6 +50,7 @@ static void test_linear_response_scan(void) {
   int status;
   assert(waitpid(writer, &status, 0) == writer);
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  maude.pid = 0;
 }
 
 static void forget_controller(void) {
@@ -97,6 +100,7 @@ static void test_closed_port_abandons_a_command(void) {
     _exit(0); /* closes the last write end of the port */
   }
   close(port[1]);
+  maude.pid = closer;
 
   size_t capacity = 0;
   char *output = NULL;
@@ -106,6 +110,7 @@ static void test_closed_port_abandons_a_command(void) {
   free(output);
 
   assert(waitpid(closer, NULL, 0) == closer);
+  maude.pid = 0;
   close(port[0]);
   close(interpreter[0]);
   close(interpreter[1]);
