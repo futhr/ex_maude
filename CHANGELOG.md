@@ -12,6 +12,8 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 ### Bug Fixes:
 
+* cnode: use the Erlang node's host when naming the bridge by futhr
+
 * backends: enforce deadlines and confirm delivery before session reuse by futhr
 
 * pool: finish shutdown when an overflow worker is still starting by futhr
