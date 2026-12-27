@@ -1,6 +1,6 @@
 # Search command echo identity
 
-SearchRun parser `ex_maude.search-run.v3` accepts Maude's layout changes in the
+SearchRun parser `ex_maude.search-run.v4` accepts Maude's layout changes in the
 echo of the exact submitted normalized search command. The query digest still
 hashes the original normalized command bytes. Layout tolerance does not equate
 different terms, bounds, modules, patterns, conditions, string contents or
@@ -15,7 +15,9 @@ backquoted character remains part of its word token; the original spelling
 must match. Double-quoted strings are one token, retaining every byte and C
 escape spelling. Layout inside strings is significant. Invalid UTF-8, NUL,
 unterminated strings/escapes, nonprinting word bytes and inputs over 16 MiB
-refuse. String contents may contain UTF-8. An empty or unterminated command
+refuse. String contents may contain UTF-8. Maude prints each byte above 127 in
+a string as three octal digits, so such a byte equals exactly that escape. No
+other change of escape spelling is accepted. An empty or unterminated command
 refuses. After the echoed terminating period, only horizontal layout followed
 by a line ending or end of input is allowed before completion output.
 
@@ -32,7 +34,7 @@ these boundaries avoids the false equivalences of removing all whitespace.
 
 Hand expectations precede implementation: punctuation/layout variants,
 multiline echo, exact and changed quoted whitespace/escapes, preserved and
-changed backquoted tokens, merged words, wrong module/bounds/initial/pattern,
+changed backquoted tokens, UTF-8 and its octal form, merged words, wrong module/bounds/initial/pattern,
 unknown prefixes, missing period and malformed byte/quote cases. A generated
 property independently renders token lists with layout variations and a changed
 numeric token; 300 examples per seed at 20261005, 27182818 and 31415926 must

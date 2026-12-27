@@ -21,7 +21,7 @@ defmodule ExMaude.Verification.SearchRun do
   alias ExMaude.Verification.Snapshot
   alias ExMaude.Verification.Version
 
-  @parser_version "ex_maude.search-run.v3"
+  @parser_version "ex_maude.search-run.v4"
   @solution ~r/^Solution\s+(\d+)\s+\(state\s+(\d+)\)$/m
   @max_output 16_777_216
   @max_bound 1_000_000

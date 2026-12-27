@@ -43,14 +43,32 @@ defmodule ExMaude.Verification.CommandEcho do
 
       {:ok, value, rest} ->
         case token(actual) do
-          {:ok, ^value, actual_rest} -> compare(actual_rest, rest, value)
-          _ -> false
+          {:ok, echoed, actual_rest} ->
+            printed(echoed) == printed(value) and compare(actual_rest, rest, value)
+
+          _ ->
+            false
         end
 
       _ ->
         false
     end
   end
+
+  # Maude prints a byte above 127 in a string as three octal digits. An
+  # escaped byte of that kind keeps its spelling, so it never matches.
+  defp printed(<<?", _::binary>> = token), do: printed(token, <<>>)
+  defp printed(token), do: token
+
+  defp printed(<<?\\, char, rest::binary>>, done), do: printed(rest, <<done::binary, ?\\, char>>)
+
+  defp printed(<<byte, rest::binary>>, done) when byte > 127 do
+    octal = <<?0 + div(byte, 64), ?0 + rem(div(byte, 8), 8), ?0 + rem(byte, 8)>>
+    printed(rest, <<done::binary, ?\\, octal::binary>>)
+  end
+
+  defp printed(<<byte, rest::binary>>, done), do: printed(rest, <<done::binary, byte>>)
+  defp printed(<<>>, done), do: done
 
   defp line_end?(<<char, rest::binary>>) when char in @horizontal, do: line_end?(rest)
   defp line_end?(<<>>), do: true

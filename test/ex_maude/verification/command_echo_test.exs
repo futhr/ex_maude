@@ -41,6 +41,26 @@ defmodule ExMaude.Verification.CommandEchoTest do
     refute CommandEcho.matches?(String.replace(quoted, "a`,b", "a,b") <> "\n", quoted)
   end
 
+  test "bytes above 127 in a string match only their printed octal form" do
+    command = ~S|search [2,2] in ECHO : named("kök") =>* bad .|
+    echo = ~S|search [2, 2] in ECHO : named("k\303\266k") =>* bad .|
+    assert CommandEcho.matches?(echo <> "\n", command)
+    assert CommandEcho.matches?(command <> "\n", command)
+
+    for other <- [~S(k\303\267k), ~S(k\\303\266k), "kok", "kök "] do
+      changed = String.replace(echo, ~S(k\303\266k), other)
+      refute CommandEcho.matches?(changed <> "\n", command)
+    end
+
+    # The backslash before the letter is not the backslash of an octal escape.
+    refute CommandEcho.matches?(
+             String.replace(echo, ~S(k\303\266k), ~S(k\\303\266k)) <> "\n",
+             String.replace(command, "kök", ~S(k\ök))
+           )
+
+    refute CommandEcho.matches?(~S|search \303\266 .| <> "\n", "search ö .")
+  end
+
   test "invalid or unsupported bytes and unterminated commands refuse" do
     for command <- [
           "",
