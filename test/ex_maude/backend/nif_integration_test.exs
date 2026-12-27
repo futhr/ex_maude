@@ -209,4 +209,11 @@ defmodule ExMaude.Backend.NIFIntegrationTest do
 
   defp parse_count(""), do: 0
   defp parse_count(str), do: String.to_integer(str)
+
+  @tag :integration
+  @tag timeout: 120_000
+  test "Maude preserves quotes and UTF-8 across consecutive commands" do
+    pid = start_supervised!({NIF, []}, restart: :temporary)
+    ExMaude.StringCorpus.round_trip!(NIF, pid)
+  end
 end

@@ -344,4 +344,11 @@ defmodule ExMaude.Backend.CNodeIntegrationTest do
 
     assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
   end
+
+  @tag :integration
+  @tag timeout: 120_000
+  test "Maude preserves quotes and UTF-8 across consecutive commands" do
+    pid = start_supervised!({CNode, []}, restart: :temporary)
+    ExMaude.StringCorpus.round_trip!(CNode, pid)
+  end
 end

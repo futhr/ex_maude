@@ -88,4 +88,11 @@ defmodule ExMaude.Backend.PortTest do
       assert is_integer(timestamp)
     end
   end
+
+  @tag :integration
+  @tag timeout: 120_000
+  test "Maude preserves quotes and UTF-8 across consecutive commands" do
+    pid = start_supervised!({Port, []}, restart: :temporary)
+    ExMaude.StringCorpus.round_trip!(Port, pid)
+  end
 end
