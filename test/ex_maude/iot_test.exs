@@ -167,6 +167,24 @@ defmodule ExMaude.IoTTest do
       assert Enum.sort([first, second]) == ["motion-light", "night-mode"]
     end
 
+    test "returns rule ids with letters outside ASCII unchanged", %{maude_available: true} do
+      rule = fn id, state ->
+        %{
+          id: id,
+          thing_id: "lampa-kök",
+          trigger: {:always},
+          actions: [{:set_prop, "lampa-kök", "läge", state}],
+          priority: 1
+        }
+      end
+
+      for ids <- [["kök", "kök 2"], ["kök", ~S(k\303\266k)], ["東京", "🔥"]] do
+        rules = Enum.zip_with(ids, ["på", "av"], rule)
+        assert {:ok, [%{type: :state_conflict} = conflict]} = IoT.detect_conflicts(rules)
+        assert Enum.sort([conflict.rule1, conflict.rule2]) == Enum.sort(ids)
+      end
+    end
+
     test "survives property values containing quotes", %{maude_available: true} do
       # Unescaped quotes used to produce invalid Maude terms (parse errors).
       rules = [

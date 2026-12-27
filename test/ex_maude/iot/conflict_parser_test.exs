@@ -318,13 +318,23 @@ defmodule ExMaude.IoT.ConflictParserTest do
       assert ConflictParser.parse_conflicts("") == []
     end
 
-    test "handles unicode characters in rule IDs" do
-      output = """
-      result ConflictSet: conflict(stateConflict, rule( "rule-αβγ", thing("d1"), always, nil, 1), rule( "rule-δεζ", thing("d1"), always, nil, 1), "Unicode rule IDs")
+    test "reads letters outside ASCII from the octal digits that Maude prints" do
+      output = ~S"""
+      result Conflict: conflict(stateConflict, rule("k\303\266k", thing("d1"), always, nil, 1), rule("k\\303\\266k", thing("d1"), always, nil, 1), "Same thing, different values")
       """
 
-      conflicts = ConflictParser.parse_conflicts(output)
-      assert is_list(conflicts)
+      # The second id has real backslashes, so the two ids stay different.
+      expected = [
+        %{
+          type: :state_conflict,
+          rule1: "kök",
+          rule2: ~S(k\303\266k),
+          reason: "Same thing, different values"
+        }
+      ]
+
+      assert ConflictParser.parse_conflicts(output) == expected
+      assert ConflictParser.parse_result(output) == {:ok, expected}
     end
 
     test "handles escaped quotes in values" do
