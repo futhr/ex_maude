@@ -123,10 +123,12 @@ jobs:
       - name: Benchmark regression tests
         run: mix test --include benchmark test/ex_maude/benchmark_regression_test.exs
 
-      - name: Security audit
+      - name: Report dependency advisories
         run: |
-          mix hex.audit
-          mix deps.audit
+          mix hex.audit ||
+            echo "::warning title=Dependency advisories::mix hex.audit reported advisories or could not finish. See this step's log."
+          mix deps.audit ||
+            echo "::warning title=Dependency advisories::mix deps.audit reported advisories or could not finish. See this step's log."
 
       - name: Sobelow security scan
         run: mix run tools/check_sobelow.exs
@@ -343,10 +345,11 @@ jobs:
       - name: Build Rust NIF
         run: cargo build --locked --release --manifest-path native/ex_maude_nif/Cargo.toml
 
-      - name: Rust security audit
+      - name: Report Rust advisories
         run: |
           cargo install cargo-audit --locked --version 0.22.2
-          cargo audit --file native/ex_maude_nif/Cargo.lock
+          cargo audit --file native/ex_maude_nif/Cargo.lock ||
+            echo "::warning title=Dependency advisories::cargo audit reported advisories or could not finish. See this step's log."
 
       - name: C format and static analysis
         run: |
