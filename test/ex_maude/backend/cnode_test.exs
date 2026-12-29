@@ -111,9 +111,11 @@ defmodule ExMaude.Backend.CNodeTest do
 
       {worker, ref} = from = {self(), make_ref()}
 
+      # Allow dispatch to finish even when synchronous telemetry handlers are busy.
+      # Expiry before dispatch keeps the worker alive and misses the bridge failure.
       assert {:stop, {:shutdown, {:bridge_failure, type}}, ^state} =
                CNode.handle_call(
-                 {:execute, "reduce in NAT : 1 .", request(50)},
+                 {:execute, "reduce in NAT : 1 .", request(2_000)},
                  from,
                  state
                )
