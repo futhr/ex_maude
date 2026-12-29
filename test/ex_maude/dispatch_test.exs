@@ -232,8 +232,10 @@ defmodule ExMaude.DispatchTest do
     test "all attempts share one wait for a worker" do
       worker = abandoned_worker()
       started = System.monotonic_time(:millisecond)
-      # May wait 1.2 seconds for a worker, however many attempts that takes.
-      task = queued_behind(worker, timeout: 200)
+      # May wait 3 seconds for a worker, however many attempts that takes. The
+      # first call gives up after 3 seconds too, so the worker resumed below has
+      # 1.5 seconds to stop before the pool would hand it out again.
+      task = queued_behind(worker, timeout: 2_000)
 
       # Takes the replacement and keeps it, so the retry finds the pool empty.
       test = self()
@@ -245,13 +247,13 @@ defmodule ExMaude.DispatchTest do
           receive do: (:release -> ExMaude.Pool.checkin(replacement, pool: @retry_pool))
         end)
 
-      Process.sleep(700)
+      Process.sleep(1_500)
       :ok = :sys.resume(worker)
 
-      assert_receive {:holding, replacement} when replacement != worker, 1_000
+      assert_receive {:holding, replacement} when replacement != worker, 3_000
       assert {:error, %Error{type: :pool_error}} = Task.await(task)
-      # A second full wait would end 1.9 seconds after the start.
-      assert System.monotonic_time(:millisecond) - started < 1_550
+      # A second full wait would end 4.5 seconds after the start.
+      assert System.monotonic_time(:millisecond) - started < 3_750
       send(holder, :release)
     end
 
