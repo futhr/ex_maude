@@ -43,6 +43,12 @@ comparison and ignored-token faults must fail it with retained reduction.
 Actual Maude searches with compact and spaced constructor arguments must have
 the same findings and complete paths but distinct original query digests.
 
+Each seed also runs the rename from `kök` to `東京`. Retain the three
+real search receipts for each seed. Check the two equivalent paths
+against each other and require one solution for the Unicode query.
+The changed-token mutant must deliberately ignore the token comparison
+after octal normalization. It must compile and fail the generated property.
+
 Before timing, verify hand refusal cases and a real compact/spaced search.
 The declared matcher smoke uses one untimed preflight and 30 timed matches
 (five groups of six) over retained actual echo bytes. Capture raw monotonic

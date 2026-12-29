@@ -64,6 +64,12 @@ defmodule ExMaude.Verification.CommandEchoIntegrationTest do
     query = Map.merge(query, %{max_depth: 2, max_solutions: 1})
 
     assert {:ok, receipt} = SearchRun.run(model, query, maude_path: path)
+
+    if directory = System.get_env("ECHO_EVIDENCE_DIR") do
+      File.mkdir_p!(directory)
+      File.write!(Path.join(directory, "unicode-receipt.etf"), :erlang.term_to_binary(receipt))
+    end
+
     assert receipt.termination == :solution_limit
     assert [%{solution: 1}] = receipt.solutions
   end

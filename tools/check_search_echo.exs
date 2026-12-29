@@ -8,7 +8,8 @@ defmodule ExMaude.EchoCampaign do
      "compare(actual, expected, nil)",
      "compare(actual, expected, nil) and String.starts_with?(raw, command)"},
     {"ignore-changed-token", "lib/ex_maude/verification/command_echo.ex",
-     "{:ok, ^value, actual_rest}", "{:ok, _ignored, actual_rest}"}
+     "printed(echoed) == printed(value)",
+     "is_binary(printed(echoed)) and is_binary(printed(value))"}
   ]
 
   @spec run() :: :ok
@@ -59,7 +60,7 @@ defmodule ExMaude.EchoCampaign do
         File.write!(directory <> ".log", log)
         status == 0 || raise "baseline failed: #{seed}"
 
-        String.contains?(log, "Result: 6 passed (1 property, 5 tests)") ||
+        String.contains?(log, "Result: 8 passed (1 property, 7 tests)") ||
           raise "incomplete baseline"
 
         validate_records(directory, 300)
@@ -94,7 +95,7 @@ defmodule ExMaude.EchoCampaign do
     })
 
     IO.puts(
-      "Echo campaign passed: 900 independent layouts, six actual queries and two compiled mutants; #{output}"
+      "Echo campaign passed: 900 independent layouts, nine actual queries and two compiled mutants; #{output}"
     )
   end
 
@@ -148,7 +149,7 @@ defmodule ExMaude.EchoCampaign do
       File.cp!(path, evidence <> "-source.ex")
       status == 2 || raise "mutant did not fail ExUnit assertions: #{id}, #{status}"
 
-      (String.contains?(log, "\nResult: 0/1 passed, 4 excluded\n") and
+      (String.contains?(log, "\nResult: 0/1 passed, 5 excluded\n") and
          String.contains?(log, "\nFailed: 1 property\n")) ||
         raise "missing property failure"
 
@@ -210,6 +211,17 @@ defmodule ExMaude.EchoCampaign do
   end
 
   defp validate_records(directory, expected) do
+    {compact, spaced} = read(Path.join(directory, "real-receipts.etf"))
+    :completed_declared_bound = compact.termination
+    :completed_declared_bound = spaced.termination
+    true = compact.query_digest != spaced.query_digest
+    true = compact.model_digest == spaced.model_digest
+    true = compact.trace.bytes == spaced.trace.bytes
+    {:ok, %{nodes: [_, _], edges: [_]}} = ExMaude.Verification.Path.decode(compact.trace.bytes, 1)
+
+    %{termination: :solution_limit, solutions: [%{solution: 1}]} =
+      read(Path.join(directory, "unicode-receipt.etf"))
+
     originals =
       Path.wildcard(Path.join(directory, "echo-*.etf"))
       |> Enum.reject(&String.ends_with?(&1, "-actual.etf"))
