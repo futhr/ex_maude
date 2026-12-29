@@ -5,6 +5,21 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.5.4](https://github.com/futhr/ex_maude/compare/v0.5.3...v0.5.4) (2026-12-29)
+
+
+
+
+### Bug Fixes:
+
+* port: frame startup and command replies incrementally by Tobias Bohwalli
+
+* verification: check Unicode receipts and mutate printed tokens by Tobias Bohwalli
+
+* verification: accept searches with letters outside ASCII by Tobias Bohwalli
+
+* parser: read letters outside ASCII back from Maude's output by Tobias Bohwalli
+
 ## [v0.5.3](https://github.com/futhr/ex_maude/compare/v0.5.2...v0.5.3) (2026-12-23)
 
 
