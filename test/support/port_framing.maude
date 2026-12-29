@@ -1,0 +1,43 @@
+--- One symbol for each prompt byte, one for either line ending and one
+--- for all other bytes. The harness checks every member of each class.
+fmod LINE-GRAMMAR is
+  sorts Cursor Symbol .
+  ops line inText m ma mau maud maude greater complete : -> Cursor [ctor] .
+  ops newline other capM a u d e gt space : -> Symbol [ctor] .
+  op grammar : Cursor Symbol -> Cursor .
+  var C : Cursor .
+  var X : Symbol .
+  eq grammar(C, newline) = line .
+  eq grammar(line, capM) = m .
+  eq grammar(m, a) = ma .
+  eq grammar(ma, u) = mau .
+  eq grammar(mau, d) = maud .
+  eq grammar(maud, e) = maude .
+  eq grammar(maude, gt) = greater .
+  eq grammar(greater, space) = complete .
+  eq grammar(C, X) = inText [owise] .
+endfm
+
+mod PORT-FRAMING is
+  protecting LINE-GRAMMAR .
+  sort State .
+  op pair : Cursor Cursor -> State [ctor] .
+  op observed : Cursor Symbol -> Cursor .
+  vars S T : Cursor .
+
+  --- INSERT OBSERVATIONS
+
+  --- Stop at the first discrepancy or complete prompt.
+  crl [break] : pair(S, S) => pair(grammar(S, newline), observed(S, newline)) if S =/= complete .
+  crl [text] : pair(S, S) => pair(grammar(S, other), observed(S, other)) if S =/= complete .
+  crl [letter-M] : pair(S, S) => pair(grammar(S, capM), observed(S, capM)) if S =/= complete .
+  crl [letter-a] : pair(S, S) => pair(grammar(S, a), observed(S, a)) if S =/= complete .
+  crl [letter-u] : pair(S, S) => pair(grammar(S, u), observed(S, u)) if S =/= complete .
+  crl [letter-d] : pair(S, S) => pair(grammar(S, d), observed(S, d)) if S =/= complete .
+  crl [letter-e] : pair(S, S) => pair(grammar(S, e), observed(S, e)) if S =/= complete .
+  crl [closing] : pair(S, S) => pair(grammar(S, gt), observed(S, gt)) if S =/= complete .
+  crl [blank] : pair(S, S) => pair(grammar(S, space), observed(S, space)) if S =/= complete .
+endm
+
+search in PORT-FRAMING : pair(line, line) =>* pair(S:Cursor, T:Cursor) such that S:Cursor =/= T:Cursor .
+quit

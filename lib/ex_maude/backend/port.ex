@@ -2,6 +2,9 @@ defmodule ExMaude.Backend.Port do
   @moduledoc """
   Runs one interactive Maude process over an Erlang port. This is the default
   backend. It reads through the next `Maude> ` prompt for each command.
+  A prompt starts a line. Its trailing space is required. Send one command
+  per call. If the read containing the prompt carries further output,
+  the worker refuses the ambiguous reply and closes the session.
 
   Commands run in arrival order. A pool-wide load can reach a checked-out
   worker and wait behind its current command. Queue time counts against the
@@ -30,13 +33,12 @@ defmodule ExMaude.Backend.Port do
   use GenServer
   require Logger
 
+  alias ExMaude.Backend.Port.Reply
   alias ExMaude.{Binary, Command, Config, Dispatch, Error, Guard, Preloads, Telemetry}
 
   @default_timeout_ms 5_000
   @default_max_response_bytes 16 * 1024 * 1024
   @startup_timeout_ms 10_000
-  @prompt_marker "Maude> "
-  @prompt_marker_size byte_size(@prompt_marker)
   @maximum_response_bytes 2_147_483_000
   @maude_args ["-no-banner", "-no-wrap", "-no-advise"]
 
@@ -60,25 +62,21 @@ defmodule ExMaude.Backend.Port do
   @typedoc """
   Internal state for the Port backend GenServer.
   """
-  @type t :: %__MODULE__{
-          port: port() | nil,
-          buffer: [binary()],
-          buffer_size: non_neg_integer(),
-          scan_tail: binary(),
-          pending: pending() | nil,
-          waiting: :queue.queue({term(), GenServer.from()}),
-          maude_path: String.t() | nil,
-          os_pid: non_neg_integer() | nil,
-          guarded: boolean(),
-          max_response_bytes: pos_integer(),
-          owner: pid() | nil,
-          owner_ref: reference() | nil
-        }
+  @opaque t :: %__MODULE__{
+            port: port() | nil,
+            reply: Reply.t(),
+            pending: pending() | nil,
+            waiting: :queue.queue({term(), GenServer.from()}),
+            maude_path: String.t() | nil,
+            os_pid: non_neg_integer() | nil,
+            guarded: boolean(),
+            max_response_bytes: pos_integer(),
+            owner: pid() | nil,
+            owner_ref: reference() | nil
+          }
 
   defstruct port: nil,
-            buffer: [],
-            buffer_size: 0,
-            scan_tail: "",
+            reply: %Reply{},
             pending: nil,
             waiting: :queue.new(),
             maude_path: nil,
@@ -259,27 +257,22 @@ defmodule ExMaude.Backend.Port do
   @impl GenServer
   def handle_info({port, {:data, data}}, %{port: port} = state) do
     chunk = IO.iodata_to_binary(data)
-    chunks = [chunk | state.buffer]
-    buffer_size = state.buffer_size + byte_size(chunk)
 
-    case prompt_offset(state.scan_tail, chunk, state.buffer_size) do
-      {:ok, offset} when offset <= state.max_response_bytes ->
-        complete_command(assemble_response(chunks, offset), state)
+    case Reply.push(state.reply, chunk, state.max_response_bytes) do
+      {:ok, raw, ""} ->
+        complete_command(raw, state)
 
-      {:ok, _} ->
-        response_too_large(%{state | buffer_size: buffer_size})
+      {:ok, _, _} ->
+        error = Error.new(:parse_error, "Unexpected output after the Maude prompt")
+        reply_to_pending(state.pending, Dispatch.retiring({:error, error}))
+        Dispatch.completed(:port, :transport_error)
+        {:stop, {:shutdown, :unexpected_output}, reset_response(%{state | pending: nil})}
 
-      :error when buffer_size > state.max_response_bytes + @prompt_marker_size ->
-        response_too_large(%{state | buffer_size: buffer_size})
+      :response_too_large ->
+        response_too_large(state, state.reply.size + byte_size(chunk))
 
-      :error ->
-        {:noreply,
-         %{
-           state
-           | buffer: chunks,
-             buffer_size: buffer_size,
-             scan_tail: next_scan_tail(state.scan_tail, chunk)
-         }}
+      {:more, reply} ->
+        {:noreply, %{state | reply: reply}}
     end
   end
 
@@ -297,7 +290,7 @@ defmodule ExMaude.Backend.Port do
     GenServer.reply(pending.from, Dispatch.retiring({:error, Error.timeout(pending.timeout)}))
 
     emit_telemetry(:timeout, %{
-      buffer_size: state.buffer_size,
+      buffer_size: state.reply.size,
       timeout_ms: pending.timeout
     })
 
@@ -589,29 +582,26 @@ defmodule ExMaude.Backend.Port do
 
     with {:ok, remaining} <- startup_remaining(startup_timeout, now) do
       deadline = now + remaining
-      wait_for_ready_until(state, "", deadline)
+      wait_for_ready_until(state, %Reply{}, deadline)
     end
   end
 
-  defp wait_for_ready_until(state, buffer, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+  defp wait_for_ready_until(state, reply, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
 
+    if remaining > 0,
+      do: receive_startup(state, reply, deadline, remaining),
+      else: prompt_timeout()
+  end
+
+  defp receive_startup(state, reply, deadline, remaining) do
     receive do
       {port, {:data, data}} when port == state.port ->
-        buffer = buffer <> to_string(data)
-
-        case prompt_offset("", buffer, 0) do
-          {:ok, offset} when offset <= state.max_response_bytes ->
-            {:ok, reset_response(state), binary_part(buffer, 0, offset)}
-
-          {:ok, _} ->
-            {:error, :response_too_large}
-
-          :error when byte_size(buffer) > state.max_response_bytes + @prompt_marker_size ->
-            {:error, :response_too_large}
-
-          :error ->
-            wait_for_ready_until(state, buffer, deadline)
+        case Reply.push(reply, IO.iodata_to_binary(data), state.max_response_bytes) do
+          {:ok, raw, ""} -> {:ok, state, raw}
+          {:ok, _, _} -> {:error, :unexpected_output}
+          :response_too_large -> {:error, :response_too_large}
+          {:more, next} -> wait_for_ready_until(state, next, deadline)
         end
 
       {port, {:exit_status, status}} when port == state.port ->
@@ -620,10 +610,13 @@ defmodule ExMaude.Backend.Port do
       {:DOWN, ref, :process, owner, _} when ref == state.owner_ref and owner == state.owner ->
         {:error, :owner_lost}
     after
-      remaining ->
-        Logger.error("Timeout waiting for Maude prompt")
-        {:error, :no_prompt}
+      remaining -> prompt_timeout()
     end
+  end
+
+  defp prompt_timeout do
+    Logger.error("Timeout waiting for Maude prompt")
+    {:error, :no_prompt}
   end
 
   defp preload_modules(state, [], _), do: {:ok, state}
@@ -647,27 +640,20 @@ defmodule ExMaude.Backend.Port do
 
   defp parse_response(buffer), do: ExMaude.Parser.parse_backend_response(buffer)
 
-  defp assemble_response(chunks, response_size) do
-    chunks
-    |> Enum.reverse()
-    |> IO.iodata_to_binary()
-    |> binary_part(0, response_size)
-  end
-
   defp response_limit(bytes)
        when is_integer(bytes) and bytes in 1..@maximum_response_bytes,
        do: bytes
 
   defp response_limit(_), do: Config.max_response_bytes(@default_max_response_bytes)
 
-  defp response_too_large(state) do
+  defp response_too_large(state, size) do
     error = Error.response_too_large(state.max_response_bytes)
     reply_to_pending(state.pending, Dispatch.retiring({:error, error}))
 
     emit_telemetry(:command_complete, %{
       success: false,
       outcome: :response_too_large,
-      response_size: state.buffer_size,
+      response_size: size,
       max_response_bytes: state.max_response_bytes
     })
 
@@ -682,47 +668,7 @@ defmodule ExMaude.Backend.Port do
     GenServer.reply(pending.from, response)
   end
 
-  defp reset_response(state) do
-    %{state | buffer: [], buffer_size: 0, scan_tail: ""}
-  end
-
-  defp next_scan_tail(tail, chunk) do
-    combined = tail <> chunk
-    start = max(byte_size(combined) - @prompt_marker_size, 0)
-    binary_part(combined, start, byte_size(combined) - start)
-  end
-
-  defp prompt_offset(tail, chunk, preceding_size) do
-    candidate = tail <> chunk
-    base_offset = preceding_size - byte_size(tail)
-    find_prompt(candidate, base_offset, 0)
-  end
-
-  defp find_prompt(candidate, base_offset, search_start) do
-    scope_size = byte_size(candidate) - search_start
-
-    case :binary.match(candidate, @prompt_marker, scope: {search_start, scope_size}) do
-      {offset, _} ->
-        absolute_offset = base_offset + offset
-
-        if prompt_boundary?(candidate, offset, absolute_offset) do
-          {:ok, absolute_offset}
-        else
-          find_prompt(candidate, base_offset, offset + 1)
-        end
-
-      :nomatch ->
-        :error
-    end
-  end
-
-  defp prompt_boundary?(_, _, 0), do: true
-
-  defp prompt_boundary?(candidate, offset, _) when offset > 0 do
-    :binary.at(candidate, offset - 1) in [?\n, ?\r]
-  end
-
-  defp prompt_boundary?(_, _, _), do: false
+  defp reset_response(state), do: %{state | reply: %Reply{}}
 
   defp port_alive?(port), do: Port.info(port) != nil
 

@@ -142,6 +142,7 @@ defmodule ExMaude.MixProject do
         mix.exs
         README.md
         CONTRIBUTING.md
+        docs/specs/port-framing.md
         docs/specs/search-run-cancellation.md
         docs/specs/structured-search-paths.md
         docs/specs/search-command-echo.md
@@ -172,6 +173,7 @@ defmodule ExMaude.MixProject do
         "notebooks/benchmarks.livemd": [title: "Benchmarks"],
         "CHANGELOG.md": [title: "Changelog"],
         "CONTRIBUTING.md": [title: "Contributing"],
+        "docs/specs/port-framing.md": [title: "Port reply framing"],
         "docs/specs/search-run-cancellation.md": [title: "Search cancellation"],
         "docs/specs/structured-search-paths.md": [title: "Structured paths"],
         "docs/specs/search-command-echo.md": [title: "Search echo identity"],
@@ -185,6 +187,7 @@ defmodule ExMaude.MixProject do
       groups_for_extras: [
         "Getting Started": ~r/README|cheatsheet/,
         "Interactive Tutorials": ~r/notebooks\//,
+        "Execution contracts": ~r/docs\/specs\//,
         Reference: ~r/CHANGELOG|CONTRIBUTING|usage-rules|LICENSE|THIRD_PARTY/
       ],
       groups_for_modules: [

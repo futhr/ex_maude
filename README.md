@@ -450,6 +450,13 @@ Hex packages download a precompiled NIF for supported targets. A checkout
 builds the NIF from source when `EX_MAUDE_BUILD=1` is set at compile time.
 The repository's `mise.toml` sets this flag. Install Rust to build locally.
 
+The Port worker reads one reply at a time. Send one command per call.
+A line beginning with `Maude> ` ends the reply, even if a model prints
+that line itself. The same text inside a result line is ordinary data.
+If the read containing the prompt includes additional output, the worker
+rejects the reply and closes the session. See the [framing contract](docs/specs/port-framing.md)
+for split prompts, byte limits and the Maude model.
+
 ### Deadlines and shutdown
 
 A command's `:timeout` includes time queued at a worker. To include pool
@@ -504,7 +511,7 @@ toolchain used for each run.
 
 | Command | What it measures |
 |---------|------------------|
-| `mix bench` | Parser performance |
+| `mix bench` | Parsing, Port reply framing, reductions, checkout and concurrency |
 | `mix bench.backends` | Available backends after worker startup |
 | `mix bench.backends.all` | The same comparison with Erlang distribution enabled |
 | `mix bench.nif_contention` | Port and NIF throughput at equal worker counts, with unrelated file reads |

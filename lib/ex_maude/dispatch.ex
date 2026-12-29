@@ -17,6 +17,7 @@ defmodule ExMaude.Dispatch do
   @retirements [
     :command_timeout,
     :response_too_large,
+    :unexpected_output,
     :caller_lost,
     :late_completion,
     :health_check_failed

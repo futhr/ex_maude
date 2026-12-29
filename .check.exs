@@ -43,6 +43,9 @@ sobelow_command = "mix run tools/check_sobelow.exs"
     {:ex_doc, command: ["sh", "-c", "mix docs --warnings-as-errors --formatter html >/dev/null"]},
     {:benchmark_regressions,
      command: "mix test --include benchmark test/ex_maude/benchmark_regression_test.exs"},
+    {:port_framing,
+     command:
+       "mix test --include integration test/ex_maude/backend/port_prompt_model_test.exs test/ex_maude/backend/port_test.exs"},
     {:search_cancellation, command: "mix run tools/check_search_cancellation.exs"},
     {:search_paths, command: "mix run tools/check_search_paths.exs"},
     {:search_echo, command: "mix run tools/check_search_echo.exs"},

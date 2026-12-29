@@ -173,6 +173,29 @@ defmodule ExMaude.Backend.PortLifecycleTest do
       refute next_response =~ "payload"
     end
 
+    test "unclaimed bytes after a prompt retire the worker without a successful reply" do
+      pid = start_fake_worker()
+      ref = Process.monitor(pid)
+      task = Task.async(fn -> Port.execute(pid, "hang", timeout: 5_000) end)
+      wait_until_pending(pid)
+      port = :sys.get_state(pid).port
+      send(pid, {port, {:data, "result Nat: 1\nMaude> result Nat: 2\nMaude> "}})
+
+      assert {:error, %Error{type: :parse_error, raw_output: nil}} = Task.await(task)
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, :unexpected_output}}, 1_000
+    end
+
+    test "refuses a broken prompt at the limit even if the interpreter stays silent" do
+      pid = start_fake_worker(max_response_bytes: 4)
+      task = Task.async(fn -> Port.execute(pid, "hang", timeout: 5_000) end)
+      wait_until_pending(pid)
+      port = :sys.get_state(pid).port
+      send(pid, {port, {:data, "abc\nMaude>"}})
+      assert :sys.get_state(pid).reply.size == 10
+      send(pid, {port, {:data, "!"}})
+      assert {:error, %Error{type: :response_too_large}} = Task.await(task, 1_000)
+    end
+
     test "an oversized response returns a structured error and retires the worker" do
       pid = start_fake_worker(max_response_bytes: 64)
       ref = Process.monitor(pid)
@@ -221,6 +244,32 @@ defmodule ExMaude.Backend.PortLifecycleTest do
   end
 
   describe "startup failures" do
+    @tag :tmp_dir
+    test "startup and preloads use the same byte limit as commands", %{tmp_dir: dir} do
+      Process.flag(:trap_exit, true)
+      path = Path.join(dir, "framed")
+      file = Path.join(dir, "sample.maude")
+      File.write!(file, "")
+
+      File.write!(path, ~S"""
+      #!/bin/sh
+      printf 'abc\nMaude> '
+      read -r line || exit 1
+      printf 'abc\nMaude> '
+      read -r line
+      """)
+
+      File.chmod!(path, 0o700)
+
+      assert {:error, {:maude_start_failed, :response_too_large}} =
+               Port.start_link(maude_path: path, max_response_bytes: 3)
+
+      {:ok, pid} =
+        Port.start_link(maude_path: path, max_response_bytes: 4, preload_modules: [file])
+
+      assert :ok = Port.stop(pid)
+    end
+
     test "init fails fast when the binary never prints a prompt" do
       Process.flag(:trap_exit, true)
 
