@@ -8,6 +8,8 @@ defmodule ExMaude.Bench do
   and `BENCH_OUTPUT_DIR` override measurement settings and the report location.
   """
 
+  alias ExMaude.Backend.Port.Reply
+
   @doc """
   Runs the complete benchmark suite.
 
@@ -20,6 +22,7 @@ defmodule ExMaude.Bench do
     IO.puts("")
 
     parser_benchmarks()
+    framing_benchmarks()
 
     maude_path = ExMaude.Binary.find()
 
@@ -91,6 +94,49 @@ defmodule ExMaude.Bench do
          """}
       ]
     )
+  end
+
+  defp framing_benchmarks do
+    short = "result String: \"Maude> inline\"\n"
+    block = :binary.copy("result Nat: 42 \n", 256)
+    bytes = :binary.copy(block, 64)
+
+    scenarios = %{
+      "short reply, split prompt" => frame([short <> "Mau", "de> "], short),
+      "256 KiB, one read" => frame([bytes <> "Maude> "], bytes),
+      "256 KiB, 4 KiB reads" => frame(List.duplicate(block, 64) ++ ["Maude> "], bytes)
+    }
+
+    Benchee.run(scenarios,
+      warmup: seconds("BENCH_WARMUP", 2),
+      time: seconds("BENCH_TIME", 5),
+      memory_time: seconds("BENCH_MEMORY_TIME", 2),
+      formatters: [
+        Benchee.Formatters.Console,
+        {Benchee.Formatters.Markdown,
+         file: report_path("framing"),
+         description: """
+         ## Port reply framing
+
+         Each call finds the prompt and joins one reply from prebuilt chunks.
+         No interpreter, transport or result parser runs inside the measurement.
+         Compare the two large cases to isolate the cost of splitting a reply.
+         """}
+      ]
+    )
+  end
+
+  defp frame(chunks, expected) do
+    limit = byte_size(expected)
+
+    read = fn ->
+      Enum.reduce(chunks, {:more, %Reply{}}, fn chunk, {:more, reply} ->
+        Reply.push(reply, chunk, limit)
+      end)
+    end
+
+    {:ok, ^expected, ""} = read.()
+    read
   end
 
   defp maude_benchmarks do
@@ -186,7 +232,7 @@ defmodule ExMaude.Bench do
 
   defp write_index do
     links =
-      for name <- ["parser", "reductions", "pool", "concurrency"],
+      for name <- ["parser", "framing", "reductions", "pool", "concurrency"],
           File.exists?(report_path(name)) do
         "- [#{String.capitalize(name)}](#{name}.md)"
       end

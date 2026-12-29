@@ -14,6 +14,7 @@ defmodule ExMaude.BenchmarkRegressionTest do
 
     for {section, scenario} <- [
           {"parser", "parse_search_results"},
+          {"framing", "short reply, split prompt"},
           {"reductions", "reduce simple"},
           {"pool", "pool transaction"},
           {"concurrency", "parallel 5 reduces"}
