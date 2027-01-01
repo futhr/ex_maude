@@ -110,7 +110,7 @@ defmodule ExMaude.MixProject do
       {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
       {:benchee, "~> 1.3", only: :dev, runtime: false},
       {:benchee_markdown, "~> 0.3", only: :dev, runtime: false},
-      {:git_ops, "~> 2.12.3", only: :dev, runtime: false},
+      {:git_ops, "~> 2.13.0", only: :dev, runtime: false},
       {:doctest_formatter, "~> 0.4", only: [:dev, :test], runtime: false}
     ]
   end
